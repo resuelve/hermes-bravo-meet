@@ -40,9 +40,9 @@ def _is_safe_meet_url(url: str) -> bool:
 
 
 def _force_english_ui(url: str) -> str:
-    """*url* with Google's ``hl=en``, so Meet renders its English UI whatever the browser or account
-    locale: every label this bot matches (join buttons, waiting room, denial, leave, captions) is English.
-    Caption language is a separate, per-participant Meet setting and is not affected."""
+    """*url* con Google's ``hl=en`` para que Meet renderice su interfaz en inglés sin importar el locale
+    del navegador o la cuenta. Utilidad conservada para la batería de tests; ``run_bot`` ya no la aplica al
+    unirse — el bot reconoce las etiquetas de subtítulos y join en EN/ES/PT/IT de forma nativa."""
     parts = urlsplit(url)
     query = dict(parse_qsl(parts.query))
     query["hl"] = "en"
@@ -175,9 +175,13 @@ _CAPTION_OBSERVER_JS = r"""
 # Captions are turned on after admission by a real (trusted) Playwright click on the toolbar toggle while it
 # offers the positive action. A synthetic ``KeyboardEvent`` is ``isTrusted: false`` and Meet ignores it, and in
 # the lobby there is no toggle yet. Its label flips to "Turn off captions" once they are on.
-# English + Spanish (Meet's locale can be overridden by account language preference).
-_CAPTIONS_ON_RE = re.compile(r"(Turn on|Activar) (captions|subtítulos)", re.IGNORECASE)
-_CAPTIONS_OFF_RE = re.compile(r"(Turn off|Desactivar) (captions|subtítulos)", re.IGNORECASE)
+# EN + ES + PT + IT (Meet's locale follows the account language preference). Italian inserts an
+# article ("Attiva i sottotitoli"), so an optional article is allowed between verb and noun.
+_CAPTION_NOUNS = r"captions|subt[ií]tulos|legendas|sottotitoli"
+_CAPTIONS_ON_RE = re.compile(
+    rf"\b(Turn on|Activar|Ativar|Attiva)\s+(?:i\s+)?({_CAPTION_NOUNS})", re.IGNORECASE)
+_CAPTIONS_OFF_RE = re.compile(
+    rf"\b(Turn off|Desactivar|Desativar|Disattiva)\s+(?:i\s+)?({_CAPTION_NOUNS})", re.IGNORECASE)
 
 # The waiting room also has a "Leave call" button, so the admission probe alone reported ``inCall`` while the
 # bot still waited for the host. English only, like ``_DENIED_PROBE_JS``.
@@ -428,6 +432,21 @@ def _enable_captions(page) -> bool | None:
     return None
 
 
+# Pre-join buttons in EN + ES + PT + IT. Second element: True when the button admits the bot to a
+# locked meeting (it lands in the lobby) instead of joining directly. "Switch here" is deliberately
+# absent — clicking it displaces the user's active session.
+_JOIN_LABELS = (
+    ("Join now", False), ("Ask to join", True),
+    ("Unirse ahora", False), ("Solicitar unirse", True),
+    ("Entrar agora", False), ("Pedir para entrar", True),
+    ("Partecipa ora", False), ("Chiedi di partecipare", True),
+    ("Join here too", False), ("Unirse también", False),
+    ("Entrar também", False), ("Partecipa anche", False),
+    ("Rejoin", False), ("Volver a unirse", False),
+    ("Entrar novamente", False), ("Rientra", False),
+)
+
+
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
     """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
     'Join now' / 'Ask to join' (the latter → lobby_waiting).
@@ -441,19 +460,23 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
         # "Join here too" (join WITHOUT displacing the active session) is collapsed behind
         # "Other ways to join"; expand it once so Meet offers the non-switching join option.
+        # EN + ES + PT + IT.
         if not expanded:
-            more = _visible(page.get_by_role("button", name="Other ways to join", exact=False))
-            if more is None:
-                more = _visible(page.get_by_role("button", name="Otras formas de unirse", exact=False))
+            more = None
+            for phrase in ("Other ways to join", "Otras formas de unirse",
+                           "Outras formas de entrar", "Altri modi per partecipare"):
+                more = _visible(page.get_by_role("button", name=phrase, exact=False))
+                if more is not None:
+                    break
             if more is not None and _quiet(lambda: (more.click(timeout=3_000), True)):
                 expanded = True
                 time.sleep(1.5)
-        for label in ("Join now", "Ask to join", "Join here too", "Unirse también", "Rejoin"):
+        for label, is_ask in _JOIN_LABELS:
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
                 _mute_local_av(page, keep_mic=keep_mic)
             if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
-                if label == "Ask to join":
+                if is_ask:
                     state.set(lobby_waiting=True)
                 return
         if time.time() >= deadline:
@@ -595,7 +618,7 @@ def run_bot() -> int:
             context = browser.new_context(**context_args)
             page = context.new_page()
             try:
-                page.goto(_force_english_ui(cfg.url), wait_until="domcontentloaded", timeout=30_000)
+                page.goto(cfg.url, wait_until="domcontentloaded", timeout=30_000)
             except Exception as e:
                 state.set(error=f"navigate failed: {e}", exited=True)
                 return 4

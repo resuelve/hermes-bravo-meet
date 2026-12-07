@@ -1,0 +1,15 @@
+[project]
+name = "hermes-bravo-meet"
+version = "0.4.0"
+description = "Bravo Meet bot for Hermes Agent: join, transcribe, speak, follow up (Bravo fork of the official google-meet plugin)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Nous Research" }]
+requires-python = ">=3.11"
+dependencies = [
+  "playwright==1.64.0; sys_platform != 'android'",
+  "websockets==15.0.1; sys_platform != 'android'",
+]
+
+[project.urls]
+Homepage = "https://github.com/resuelve/hermes-bravo-meet"

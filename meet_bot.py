@@ -122,6 +122,9 @@ _CAPTION_OBSERVER_JS = r"""
   window.__hermesMeetQueue = [];
 
   const captionSelector = '[role="region"][aria-label*="aption" i], ' +
+                          '[role="region"][aria-label*="ubtítulo" i], ' +
+                          '[role="region"][aria-label*="egenda" i], ' +
+                          '[role="region"][aria-label*="ottotitoli" i], ' +
                           'div[jsname="YSxPC"], ' +  // legacy
                           'div[jsname="tgaKEf"]';    // current (Apr 2026)
 
@@ -182,6 +185,11 @@ _CAPTIONS_ON_RE = re.compile(
     rf"\b(Turn on|Activar|Ativar|Attiva)\s+(?:i\s+)?({_CAPTION_NOUNS})", re.IGNORECASE)
 _CAPTIONS_OFF_RE = re.compile(
     rf"\b(Turn off|Desactivar|Desativar|Disattiva)\s+(?:i\s+)?({_CAPTION_NOUNS})", re.IGNORECASE)
+# Botón que revela el toggle de subtítulos cuando la barra de Meet abre un menú en vez de un toggle
+# directo (es-419: "Subtítulos y traducción"). EN suele usar toggle directo, ya cubierto arriba.
+_CAPTIONS_MENU_RE = re.compile(
+    r"subtítulos y traducción|legendas e tradução|sottotitoli e traduzione|captions and translation",
+    re.IGNORECASE)
 
 # The waiting room also has a "Leave call" button, so the admission probe alone reported ``inCall`` while the
 # bot still waited for the host. English only, like ``_DENIED_PROBE_JS``.
@@ -196,10 +204,20 @@ _LEAVE_CALL_JS = (
 # or participant list visible.
 _ADMISSION_PROBE_JS = r"""
     (() => {
-      if (document.querySelector('button[aria-label*="eave call" i]')) return true;
+      // "Leave call" — EN/ES/PT/IT. El caller además chequea _in_lobby para no confundir
+      // la sala de espera (que también tiene botón de salir) con estar dentro de la llamada.
+      if (document.querySelector(
+          'button[aria-label*="eave call" i], button[aria-label*="bandonar la llamada" i], '
+          'button[aria-label*="alir de la llamada" i], button[aria-label*="air da chamada" i], '
+          'button[aria-label*="sci dalla chiamata" i]')) return true;
+      // Caption region (once our observer is installed) or language-independent jsname divs.
       if (window.__hermesMeetInstalled && document.querySelector(
-          '[role="region"][aria-label*="aption" i], div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
-      return !!document.querySelector('[aria-label*="articipants" i]');
+          '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="ubtítulo" i], '
+          '[role="region"][aria-label*="egenda" i], [role="region"][aria-label*="ottotitoli" i], '
+          'div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
+      // "Participants" — EN/ES/PT/IT
+      return !!document.querySelector(
+          '[aria-label*="articipants" i], [aria-label*="articipantes" i], [aria-label*="artecipanti" i]');
     })();
     """
 
@@ -421,14 +439,26 @@ def _in_lobby(page) -> bool:
 
 
 def _enable_captions(page) -> bool | None:
-    """Turn live captions on with a trusted click on the toggle while it reads "Turn on captions".
-    True: they are on (the toggle offers "Turn off captions"); False: clicked now, check again later;
-    None: no toggle visible yet. Never clicks the toggle when it would turn captions off."""
+    """Turn live captions on. Two shapes across Meet locales: a direct toolbar toggle, or a
+    "Subtítulos y traducción" menu button that reveals the "Activar subtítulos" toggle.
+    True: on (toggle offers the negative action); False: clicked, re-check later; None: nothing
+    actionable yet. Never clicks when it would turn captions off."""
+    # Captions already on?
     if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
         return True
+    # Direct toolbar toggle?
     toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
     if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
         return False
+    # Menu-based (es-419 and similar): open the captions menu, then act on the toggle inside.
+    menu = _visible(page.get_by_role("button", name=_CAPTIONS_MENU_RE))
+    if menu is not None and _quiet(lambda: (menu.click(timeout=3_000), True)):
+        time.sleep(0.6)
+        if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
+            return True  # the menu revealed captions are already on
+        toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
+        if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
+            return False
     return None
 
 
@@ -463,7 +493,7 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         # EN + ES + PT + IT.
         if not expanded:
             more = None
-            for phrase in ("Other ways to join", "Otras formas de unirse",
+            for phrase in ("Other ways to join", "Otras formas de unirte",
                            "Outras formas de entrar", "Altri modi per partecipare"):
                 more = _visible(page.get_by_role("button", name=phrase, exact=False))
                 if more is not None:

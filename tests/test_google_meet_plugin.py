@@ -96,7 +96,9 @@ def test_bot_opens_meet_in_english(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_MEET_URL", "https://meet.google.com/abc-defg-hij")
     monkeypatch.setenv("HERMES_MEET_OUT_DIR", str(tmp_path / "out"))
     assert meet_bot.run_bot() == 4  # navigate failed: exits before joining
-    assert visited == ["https://meet.google.com/abc-defg-hij?hl=en"]
+    # The bot navigates to the meeting URL as given: it recognizes the caption/join labels in EN/ES/PT/IT
+    # instead of forcing ``hl=en`` (see ``_force_english_ui``).
+    assert visited == ["https://meet.google.com/abc-defg-hij"]
     status = json.loads((tmp_path / "out" / "status.json").read_text(encoding="utf-8"))
     assert status["url"] == "https://meet.google.com/abc-defg-hij"
 
@@ -551,6 +553,8 @@ def test_join_polls_for_late_button_and_admission_unmutes_mic(tmp_path):
             self.ready_at, self.mic_muted, self.stop, self.clicked = ready_at, mic_muted, stop, []
 
         def locator(self, sel):
+            if "microphone" not in sel and "micrófono" not in sel:
+                return _Toggle(self, lambda: False, sel)  # this double models only the mic toggle
             muted = "Turn on microphone" in sel
             return _Toggle(self, lambda: self.mic_muted == muted, sel)
 

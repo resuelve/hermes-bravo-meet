@@ -69,6 +69,7 @@ _STATUS_FIELDS = (
     ("captioning", "captioning", False), ("captionsEnabledAttempted", "captions_enabled_attempted", False),
     ("captionsOn", "captions_on", False),
     ("lobbyWaiting", "lobby_waiting", False), ("joinAttemptedAt", "join_attempted_at", None),
+    ("joinAction", "join_action", None),
     ("joinedAt", "joined_at", None), ("lastCaptionAt", "last_caption_at", None),
     ("transcriptLines", "transcript_lines", 0), ("transcriptPath", "transcript_path", None),
     ("error", "error", None), ("exited", "exited", False), ("pid", None, None),
@@ -191,6 +192,20 @@ _CAPTIONS_MENU_RE = re.compile(
     r"subtítulos y traducción|legendas e tradução|sottotitoli e traduzione|captions and translation",
     re.IGNORECASE)
 
+# Same labels as CSS ``aria-label`` substrings, for the in-call toolbar Meet hides from the accessibility tree.
+# Italian speaks of "Attiva i sottotitoli", which is a substring of the OFF label "Disattiva i sottotitoli", so
+# the ON variants match by prefix and OFF runs first.
+_CAPTIONS_ON_SELECTOR = ', '.join(
+    [f'button[aria-label*="{lb}" i]' for lb in ("Turn on captions", "Activar subtítulos", "Ativar legendas")]
+    + ['button[aria-label^="Attiva i sottotitoli" i]', 'button[aria-label^="Attiva sottotitoli" i]'])
+_CAPTIONS_OFF_SELECTOR = ', '.join(
+    f'button[aria-label*="{lb}" i]' for lb in
+    ("Turn off captions", "Desactivar subtítulos", "Desativar legendas",
+     "Disattiva i sottotitoli", "Disattiva sottotitoli"))
+_CAPTIONS_MENU_SELECTOR = ', '.join(
+    f'button[aria-label*="{lb}" i]' for lb in
+    ("Subtítulos y traducción", "Captions and translation", "Legendas e tradução", "Sottotitoli e traduzione"))
+
 # The waiting room also has a "Leave call" button, so the admission probe alone reported ``inCall`` while the
 # bot still waited for the host. English only, like ``_DENIED_PROBE_JS``.
 _LOBBY_TEXT_RE = re.compile(
@@ -207,13 +222,13 @@ _ADMISSION_PROBE_JS = r"""
       // "Leave call" — EN/ES/PT/IT. El caller además chequea _in_lobby para no confundir
       // la sala de espera (que también tiene botón de salir) con estar dentro de la llamada.
       if (document.querySelector(
-          'button[aria-label*="eave call" i], button[aria-label*="bandonar la llamada" i], '
-          'button[aria-label*="alir de la llamada" i], button[aria-label*="air da chamada" i], '
+          'button[aria-label*="eave call" i], button[aria-label*="bandonar la llamada" i], ' +
+          'button[aria-label*="alir de la llamada" i], button[aria-label*="air da chamada" i], ' +
           'button[aria-label*="sci dalla chiamata" i]')) return true;
       // Caption region (once our observer is installed) or language-independent jsname divs.
       if (window.__hermesMeetInstalled && document.querySelector(
-          '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="ubtítulo" i], '
-          '[role="region"][aria-label*="egenda" i], [role="region"][aria-label*="ottotitoli" i], '
+          '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="ubtítulo" i], ' +
+          '[role="region"][aria-label*="egenda" i], [role="region"][aria-label*="ottotitoli" i], ' +
           'div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
       // "Participants" — EN/ES/PT/IT
       return !!document.querySelector(
@@ -415,6 +430,37 @@ def _config_from_env() -> _BotConfig:
         lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")))
 
 
+# "Turn off …" toggles in EN + ES + PT + IT. Meet's UI follows the account language and this bot's account is
+# es-419, where they read "Desactivar micrófono/cámara": the English-only labels left Chromium's fake camera and
+# microphone live, so the meeting saw a test pattern and heard its test tone.
+_DEVICE_OFF_RE = {
+    "camera": re.compile(r"Turn off camera|Desactivar cámara|Desativar câmera|"
+                         r"Disattiva (?:la )?fotocamera", re.IGNORECASE),
+    "microphone": re.compile(r"Turn off microphone|Desactivar micrófono|Desativar microfone|"
+                             r"Disattiva (?:il )?microfono", re.IGNORECASE)}
+_DEVICE_OFF_SELECTOR = {
+    "camera": ', '.join(f'button[aria-label*="{lb}" i]' for lb in
+                        ("Turn off camera", "Desactivar cámara", "Desativar câmera", "Disattiva la fotocamera",
+                         "Disattiva fotocamera")),
+    "microphone": ', '.join(f'button[aria-label*="{lb}" i]' for lb in
+                            ("Turn off microphone", "Desactivar micrófono", "Desativar microfone",
+                             "Disattiva il microfono", "Disattiva microfono"))}
+_MIC_ON_RE = re.compile(r"Turn on microphone|Activar micrófono|Ativar microfone|"
+                        r"Attiva (?:il )?microfono", re.IGNORECASE)
+_MIC_ON_SELECTOR = ', '.join(f'button[aria-label*="{lb}" i]' for lb in
+                            ("Turn on microphone", "Activar micrófono", "Ativar microfone",
+                             "Attiva il microfono", "Attiva microfono"))
+
+
+def _visible_in(page, selector: str):
+    """First visible element matching a CSS ``aria-label`` selector, or None.
+    CSS, not ``get_by_role``: Meet marks its in-call chrome ``aria-hidden`` while the mouse is idle and a role
+    locator then sees nothing inside the call. A page double without ``locator`` simply yields None."""
+    locator = getattr(page, "locator", None)
+    loc = _quiet(locator, selector) if locator is not None else None
+    return _visible(loc) if loc is not None else None
+
+
 def _mute_local_av(page, *, keep_mic: bool) -> str:
     """Turn the camera off, and the microphone too unless realtime needs it. Chromium's fake capture
     device (``--use-fake-device-for-media-stream``) shows everyone a green test pattern and its
@@ -423,12 +469,12 @@ def _mute_local_av(page, *, keep_mic: bool) -> str:
     state for status: ``muted`` / ``live`` / ``unknown`` (toggle not found or localized)."""
     devices = ("camera",) if keep_mic else ("camera", "microphone")
     for device in devices:
-        live = _visible(page.get_by_role("button", name=re.compile(rf"Turn off {device}", re.IGNORECASE)))
+        live = _label_btn(page, _DEVICE_OFF_SELECTOR[device], _DEVICE_OFF_RE[device])
         if live is not None:
-            _quiet(live.click, timeout=2_000)
+            _press(page, live, timeout=2_000)
     if keep_mic:
         return "live"
-    if _visible(page.get_by_role("button", name=re.compile(r"Turn on microphone", re.IGNORECASE))) is not None:
+    if _label_btn(page, _MIC_ON_SELECTOR, _MIC_ON_RE) is not None:
         return "muted"
     return "unknown"
 
@@ -442,22 +488,25 @@ def _enable_captions(page) -> bool | None:
     """Turn live captions on. Two shapes across Meet locales: a direct toolbar toggle, or a
     "Subtítulos y traducción" menu button that reveals the "Activar subtítulos" toggle.
     True: on (toggle offers the negative action); False: clicked, re-check later; None: nothing
-    actionable yet. Never clicks when it would turn captions off."""
+    actionable yet. Never clicks when it would turn captions off.
+    Meet hides its in-call chrome from the accessibility tree while the mouse is idle, so every lookup goes
+    through ``_label_btn``; a coachmark dialog covering the toolbar is dismissed first."""
+    _dismiss_coachmarks(page)
     # Captions already on?
-    if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
+    if _label_btn(page, _CAPTIONS_OFF_SELECTOR, _CAPTIONS_OFF_RE) is not None:
         return True
     # Direct toolbar toggle?
-    toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
-    if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
+    toggle = _label_btn(page, _CAPTIONS_ON_SELECTOR, _CAPTIONS_ON_RE)
+    if toggle is not None and _press(page, toggle, timeout=3_000):
         return False
     # Menu-based (es-419 and similar): open the captions menu, then act on the toggle inside.
-    menu = _visible(page.get_by_role("button", name=_CAPTIONS_MENU_RE))
-    if menu is not None and _quiet(lambda: (menu.click(timeout=3_000), True)):
+    menu = _label_btn(page, _CAPTIONS_MENU_SELECTOR, _CAPTIONS_MENU_RE)
+    if menu is not None and _press(page, menu, timeout=3_000):
         time.sleep(0.6)
-        if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
+        if _label_btn(page, _CAPTIONS_OFF_SELECTOR, _CAPTIONS_OFF_RE) is not None:
             return True  # the menu revealed captions are already on
-        toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
-        if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
+        toggle = _label_btn(page, _CAPTIONS_ON_SELECTOR, _CAPTIONS_ON_RE)
+        if toggle is not None and _press(page, toggle, timeout=3_000):
             return False
     return None
 
@@ -476,18 +525,111 @@ _JOIN_LABELS = (
     ("Entrar novamente", False), ("Rientra", False),
 )
 
+# Meet's pre-join coachmark ("Cambia la llamada aquí / Traslada la llamada aquí…") floats on top of the
+# buttons and intercepts their pointer events: Playwright's click times out, ``_quiet`` swallows it and the
+# bot never expands "Other ways to join" — it sits silently on the pre-join screen. Dismiss it first.
+_COACHMARK_DISMISS_LABELS = ("Entendido", "Got it", "Entendi", "Ho capito", "Dismiss")
+
+# This account is already in the call from another device, so Meet offers "Switch here" — pressing it
+# transfers (displaces) that session, so it is never clicked. "Join here too" is the safe second session.
+_SWITCH_HERE_RE = re.compile(r"cambiar aquí|switch here|mudar para c[áa]|passa qui", re.IGNORECASE)
+
+# Dispatch the click on the element itself (by aria-label), bypassing whatever overlay is on top of it.
+_DOM_CLICK_BY_LABEL_JS = r"""
+    (label) => {
+      const el = [...document.querySelectorAll('button,[role="button"],[role="menuitem"]')]
+        .find((b) => ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).includes(label));
+      if (!el) return false;
+      el.click();
+      return true;
+    }
+    """
+
+
+def _press(page, loc, *, timeout: int = 3_000, dismiss: bool = True) -> bool:
+    """Click *loc* even when Meet's coachmark overlay swallows the pointer events.
+    The pre-join coachmark ("Cambia la llamada aquí…") renders late and floats on top of "Other ways to
+    join" and of the menu it reveals; Playwright's click then times out, ``_quiet`` swallowed it and the bot
+    sat on the pre-join screen reporting nothing. Order: trusted click → dismiss the coachmark and retry →
+    DOM click on the element itself (menu items carry no aria-label, so the needle falls back to its text).
+    *dismiss* is False from inside ``_dismiss_coachmarks`` so the two never call each other in a loop.
+    True when a click was delivered."""
+    if _quiet(lambda: (loc.click(timeout=timeout), True)):
+        return True
+    if dismiss and _dismiss_coachmarks(page) and _quiet(lambda: (loc.click(timeout=2_000), True)):
+        return True
+    needle = (_quiet(loc.get_attribute, "aria-label") or "").strip()
+    if not needle:
+        lines = [ln.strip() for ln in (_quiet(loc.inner_text, timeout=1_000) or "").splitlines() if ln.strip()]
+        needle = lines[-1] if lines else ""  # drop the Material icon ligature in the first line
+    return bool(needle) and bool(_quiet(page.evaluate, _DOM_CLICK_BY_LABEL_JS, needle[:60]))
+
+
+def _dismiss_coachmarks(page) -> bool:
+    """Click Meet's coachmark/dialog away ("Entendido"/"Got it"). True when one was dismissed.
+    Text selector, not a role locator: Meet marks its in-call chrome ``aria-hidden`` while the mouse is
+    idle, and ``get_by_role`` then finds nothing inside the call (its pre-join dialogs cover the toolbar)."""
+    for label in _COACHMARK_DISMISS_LABELS:
+        locator = getattr(page, "locator", None)  # fakes in the test suite need not implement it
+        loc = _quiet(locator, f'button:has-text("{label}")') if locator is not None else None
+        btn = _visible(loc) if loc is not None else None
+        inner = getattr(btn, "inner_text", None) if btn is not None else None
+        # Only a real dismiss button (its whole label), never a button that merely contains the word.
+        text = (_quiet(inner, timeout=1_000) or "").strip().lower() if inner is not None else ""
+        if btn is not None and text.startswith(label.lower()) and _press(page, btn, timeout=2_000, dismiss=False):
+            return True
+    return False
+
+
+# Resolve the aria-labels of every button matching a pattern, in the page (word-boundary semantics intact).
+_BUTTON_LABELS_JS = r"""
+    ([source, flags]) => {
+      const rx = new RegExp(source, flags);
+      return [...document.querySelectorAll('button[aria-label],[role="button"][aria-label]')]
+        .map((b) => b.getAttribute('aria-label') || '')
+        .filter((label) => label && rx.test(label));
+    }
+    """
+
+
+def _label_btn(page, selector: str, pattern: re.Pattern):
+    """Locator for the first visible button matching *selector* (CSS ``aria-label`` substrings), else the one
+    whose aria-label matches *pattern*, else None.
+    Meet marks its in-call chrome ``aria-hidden`` while the mouse is idle, so a role locator sees no button in
+    the call even though the DOM has it; the regex pass covers labels the CSS selector missed and resolves the
+    exact aria-label in the DOM to click through a precise attribute selector (a trusted click)."""
+    btn = _visible_in(page, selector)
+    if btn is not None:
+        return btn
+    btn = _visible(page.get_by_role("button", name=pattern))
+    if btn is not None:
+        return btn
+    labels = _quiet(page.evaluate, _BUTTON_LABELS_JS,
+                    [pattern.pattern, "i" if pattern.flags & re.IGNORECASE else ""])
+    for label in (labels if isinstance(labels, list) else []):
+        loc = _quiet(page.locator, 'button[aria-label="%s"]' % str(label).replace('"', '\\"'))
+        btn = _visible(loc) if loc is not None else None
+        if btn is not None:
+            return btn
+    return None
+
 
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
     """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
-    'Join now' / 'Ask to join' (the latter → lobby_waiting).
+    'Join now' / 'Ask to join' / 'Join here too' (the latter two without displacing another session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
-    *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
+    *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby.
+    'Switch here' is never clicked: on that screen the only safe join is 'Other ways to join → Join here too',
+    which Meet hides behind a coachmark that swallows pointer events (dismissed below)."""
     deadline = time.time() + timeout
     expanded = False
     while True:
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
+        # Meet's coachmark renders late (after the buttons) and covers them: clear it every pass so neither
+        # the expand click nor the join item underneath it is left un-clickable.
+        _dismiss_coachmarks(page)
         # "Join here too" (join WITHOUT displacing the active session) is collapsed behind
         # "Other ways to join"; expand it once so Meet offers the non-switching join option.
         # EN + ES + PT + IT.
@@ -498,31 +640,43 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
                 more = _visible(page.get_by_role("button", name=phrase, exact=False))
                 if more is not None:
                     break
-            if more is not None and _quiet(lambda: (more.click(timeout=3_000), True)):
+            if more is not None and _press(page, more, timeout=2_500):
                 expanded = True
+                state.set(join_action="expanded_other_ways")
                 time.sleep(1.5)
         for label, is_ask in _JOIN_LABELS:
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
                 _mute_local_av(page, keep_mic=keep_mic)
-            if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
+            if btn is not None and _press(page, btn, timeout=2_500):
                 if is_ask:
                     state.set(lobby_waiting=True)
+                state.set(join_action=label)
                 return
         if time.time() >= deadline:
+            # Only "Switch here" on offer: the account is already in the call from another device and Meet
+            # will not present a join button. Say so instead of stalling silently until the lobby timeout.
+            switch = _visible(page.get_by_text(_SWITCH_HERE_RE))
+            state.set(join_action=("switch_here_only" if switch is not None else "no_join_button"))
+            if switch is not None:
+                state.set(error="pre-join offers only 'Switch here' — this Google account is already in the "
+                                 "call from another device; refusing to transfer it. Close that session or "
+                                 "use 'Other ways to join → Join here too'")
             return
         time.sleep(0.5)
 
 
 def _ensure_mic_on(page) -> str:
     """Unmute the bot once admitted — Meet may seat an authenticated bot muted, and a muted mic makes
-    realtime speech inaudible. The in-call toggle's aria-label is "Turn on microphone" while muted /
-    "Turn off microphone" while live; returns ``unmuted_clicked`` / ``unmuted`` / ``unknown``
-    (toggle not found: Meet variant changed or the label is localized)."""
-    muted = _visible(page.locator('button[aria-label*="Turn on microphone" i]'))
-    if muted is not None and _quiet(lambda: (muted.click(timeout=3_000), True)):
+    realtime speech inaudible. The in-call toggle's label is "Turn on microphone" while muted /
+    "Turn off microphone" while live (EN/ES/PT/IT); returns ``unmuted_clicked`` / ``unmuted`` / ``unknown``
+    (toggle not found: Meet variant changed or the label is localized).
+    Meet marks the in-call toolbar ``aria-hidden`` while the mouse is idle, so ``_label_btn`` also resolves
+    the label through the DOM instead of relying on the accessibility tree alone."""
+    muted = _label_btn(page, _MIC_ON_SELECTOR, _MIC_ON_RE)
+    if muted is not None and _press(page, muted, timeout=3_000):
         return "unmuted_clicked"
-    if _visible(page.locator('button[aria-label*="Turn off microphone" i]')) is not None:
+    if _label_btn(page, _DEVICE_OFF_SELECTOR["microphone"], _DEVICE_OFF_RE["microphone"]) is not None:
         return "unmuted"
     return "unknown"
 

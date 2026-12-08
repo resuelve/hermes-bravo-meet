@@ -410,9 +410,26 @@ def _teardown_realtime(rt: dict) -> None:
 _BotConfig = SimpleNamespace  # everything the bot reads from ``HERMES_MEET_*`` env vars
 
 
+def _avatar_camera_default() -> str:
+    """Conventional avatar camera: ``$HERMES_HOME/workspace/meetings/avatar.y4m``. Chromium loops the
+    file forever, so one pass of a GIF is enough. Empty string when the file is absent."""
+    home = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes"))
+    p = home / "workspace" / "meetings" / "avatar.y4m"
+    return str(p) if p.is_file() else ""
+
+
 def _config_from_env() -> _BotConfig:
     env = os.environ.get
     out_raw = env("HERMES_MEET_OUT_DIR", "").strip()
+    # Avatar camera: HERMES_MEET_CAMERA_FILE (a path, or "off" to disable); unset falls back to the
+    # conventional y4m above. Served to Chromium as --use-file-for-fake-video-capture.
+    _cam = env("HERMES_MEET_CAMERA_FILE", "").strip()
+    if _cam.lower() in {"off", "none", "no", "0"}:
+        _camera_file = None  # explicitly disabled — never fall back to the conventional file
+    elif _cam:
+        _camera_file = _cam
+    else:
+        _camera_file = _avatar_camera_default() or None
     return _BotConfig(
         url=env("HERMES_MEET_URL", "").strip(),
         out_dir=Path(out_raw) if out_raw else None,
@@ -427,7 +444,8 @@ def _config_from_env() -> _BotConfig:
         realtime_model=env("HERMES_MEET_REALTIME_MODEL", "gpt-realtime"),
         realtime_voice=env("HERMES_MEET_REALTIME_VOICE", "alloy"),
         realtime_instructions=env("HERMES_MEET_REALTIME_INSTRUCTIONS", ""),
-        lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")))
+        lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")),
+        camera_file=_camera_file)
 
 
 # "Turn off …" toggles in EN + ES + PT + IT. Meet's UI follows the account language and this bot's account is
@@ -461,13 +479,18 @@ def _visible_in(page, selector: str):
     return _visible(loc) if loc is not None else None
 
 
-def _mute_local_av(page, *, keep_mic: bool) -> str:
+def _mute_local_av(page, *, keep_mic: bool, keep_camera: bool = False) -> str:
     """Turn the camera off, and the microphone too unless realtime needs it. Chromium's fake capture
     device (``--use-fake-device-for-media-stream``) shows everyone a green test pattern and its
     microphone plays a test tone. Clicks a toggle only while it offers "Turn off …", so it never turns
-    a device on; Meet uses the same labels on the pre-join screen and in the call. Returns the mic
-    state for status: ``muted`` / ``live`` / ``unknown`` (toggle not found or localized)."""
-    devices = ("camera",) if keep_mic else ("camera", "microphone")
+    a device on; Meet uses the same labels on the pre-join screen and in the call. With *keep_camera*
+    (an avatar camera file is configured) the camera toggle is never clicked — the avatar stays on
+    screen. Returns the mic state for status: ``muted`` / ``live`` / ``unknown`` (toggle not found or
+    localized)."""
+    if keep_camera:
+        devices = () if keep_mic else ("microphone",)
+    else:
+        devices = ("camera",) if keep_mic else ("camera", "microphone")
     for device in devices:
         live = _label_btn(page, _DEVICE_OFF_SELECTOR[device], _DEVICE_OFF_RE[device])
         if live is not None:
@@ -615,8 +638,9 @@ def _label_btn(page, selector: str, pattern: re.Pattern):
 
 
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
-    """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
-    'Join now' / 'Ask to join' / 'Join here too' (the latter two without displacing another session).
+    """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off — the camera
+    stays on when an avatar camera file is configured — and click 'Join now' / 'Ask to join' /
+    'Join here too' (the latter two without displacing another session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
     *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby.
     'Switch here' is never clicked: on that screen the only safe join is 'Other ways to join → Join here too',
@@ -647,7 +671,7 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         for label, is_ask in _JOIN_LABELS:
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
-                _mute_local_av(page, keep_mic=keep_mic)
+                _mute_local_av(page, keep_mic=keep_mic, keep_camera=bool(getattr(cfg, "camera_file", "")))
             if btn is not None and _press(page, btn, timeout=2_500):
                 if is_ask:
                     state.set(lobby_waiting=True)
@@ -714,7 +738,7 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         if not state.in_call and (now - last_admission_check) > 3.0:
             last_admission_check = now
             if not _in_lobby(page) and _probe(page, _ADMISSION_PROBE_JS):
-                mic_state = _mute_local_av(page, keep_mic=realtime)  # again in the call: pre-join may have missed
+                mic_state = _mute_local_av(page, keep_mic=realtime, keep_camera=bool(getattr(cfg, "camera_file", "")))  # again in the call: pre-join may have missed
                 state.set(in_call=True, lobby_waiting=False, joined_at=now,
                           mic_state=_ensure_mic_on(page) if realtime else mic_state)
             elif now > lobby_deadline:
@@ -790,6 +814,11 @@ def run_bot() -> int:
     elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
         # Playwright's launch() takes no env: set PULSE_SOURCE on ourselves so Chrome inherits it.
         os.environ["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
+    if getattr(cfg, "camera_file", ""):
+        if Path(cfg.camera_file).is_file():
+            chrome_args.append("--use-file-for-fake-video-capture=" + cfg.camera_file)  # avatar camera
+        else:
+            sys.stderr.write("google_meet bot: camera file not found: " + repr(cfg.camera_file) + "\n")
     context_args = dict(_CONTEXT_ARGS)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state

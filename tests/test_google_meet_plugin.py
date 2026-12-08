@@ -891,3 +891,116 @@ def test_brief_drop_out_and_early_join_do_not_end_the_meeting(tmp_path):
     # Nobody ever comes: no "alone" exit (only the duration backstop would end it).
     reason, _ = _sit_in_call(tmp_path / "empty", {0: "alone"}, end_at=1200)
     assert reason is None
+
+
+# ---------------------------------------------------------------------------
+# Avatar camera (HERMES_MEET_CAMERA_FILE / conventional avatar.y4m)
+# ---------------------------------------------------------------------------
+
+def test_avatar_camera_config_resolution(tmp_path, monkeypatch):
+    """HERMES_MEET_CAMERA_FILE overrides; "off" disables; unset falls back to the conventional
+    $HERMES_HOME/workspace/meetings/avatar.y4m when it exists (the _isolate_home fixture points
+    HERMES_HOME at tmp_path/.hermes)."""
+    from google_meet_plugin import meet_bot
+
+    monkeypatch.delenv("HERMES_MEET_CAMERA_FILE", raising=False)
+    meetings = tmp_path / ".hermes" / "workspace" / "meetings"
+    meetings.mkdir(parents=True, exist_ok=True)
+    av = meetings / "avatar.y4m"
+
+    # no avatar file -> None (Chromium keeps its green test pattern)
+    assert meet_bot._config_from_env().camera_file is None
+    # avatar file present -> picked up automatically
+    av.write_bytes(b"Y4M")
+    assert meet_bot._config_from_env().camera_file == str(av)
+    # an explicit path wins over the conventional one
+    monkeypatch.setenv("HERMES_MEET_CAMERA_FILE", "/opt/custom.y4m")
+    assert meet_bot._config_from_env().camera_file == "/opt/custom.y4m"
+    # "off" disables even when the conventional file exists
+    monkeypatch.setenv("HERMES_MEET_CAMERA_FILE", "off")
+    assert meet_bot._config_from_env().camera_file is None
+
+
+def test_mute_local_av_keeps_camera_when_avatar_configured(tmp_path):
+    """With an avatar camera file the camera toggle is never clicked (the avatar stays on screen);
+    the mic is still muted in transcribe mode. Without keep_camera the old behavior is intact."""
+    from google_meet_plugin.meet_bot import _mute_local_av
+
+    class _AVPage:
+        def __init__(self):
+            self.clicked = []
+
+        def locator(self, sel):
+            s = sel.lower()
+            if any(w in s for w in ("camera", "cámara", "câmera", "fotocamera")):
+                return _Toggle(self, lambda: True, "camera-off")
+            if any(w in s for w in ("microphone", "micrófono", "microfone", "microfono")):
+                return _Toggle(self, lambda: True, "mic-off")
+            return _Toggle(self, lambda: False, sel)
+
+        def get_by_role(self, role, name=None, exact=False):
+            return _Toggle(self, lambda: False, name)
+
+        def evaluate(self, js, *args):
+            return []
+
+    # transcribe + avatar: only the mic is muted, the camera toggle is left alone
+    page = _AVPage()
+    assert _mute_local_av(page, keep_mic=False, keep_camera=True) == "muted"
+    assert "camera-off" not in page.clicked and "mic-off" in page.clicked
+    # realtime + avatar: nothing is touched (mic stays live for speech, avatar stays on)
+    page2 = _AVPage()
+    assert _mute_local_av(page2, keep_mic=True, keep_camera=True) == "live"
+    assert page2.clicked == []
+    # control: without keep_camera the camera IS turned off (pre-avatar behavior)
+    page3 = _AVPage()
+    _mute_local_av(page3, keep_mic=False, keep_camera=False)
+    assert "camera-off" in page3.clicked and "mic-off" in page3.clicked
+
+
+def test_bot_passes_avatar_camera_to_chromium(tmp_path, monkeypatch):
+    """run_bot serves the avatar y4m to Chromium via --use-file-for-fake-video-capture, and omits
+    the flag when no camera file is configured (then the green test pattern is what Meet sees)."""
+    import sys
+    import types
+
+    from google_meet_plugin import meet_bot
+
+    launched = []
+
+    class _Page:
+        def goto(self, url, **_kw):
+            raise RuntimeError("stop after navigation")
+
+    class _Browser:
+        def new_context(self, **_kw):
+            return types.SimpleNamespace(new_page=_Page)
+
+        def close(self): pass
+
+    class _PW:
+        chromium = types.SimpleNamespace(launch=lambda **kw: launched.append(kw) or _Browser())
+
+        def __enter__(self): return self
+
+        def __exit__(self, *_a): return False
+
+    sync_api = types.ModuleType("playwright.sync_api")
+    sync_api.sync_playwright = _PW
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    monkeypatch.setattr(meet_bot, "chromium_executable", lambda: "/usr/bin/chromium")
+    monkeypatch.setenv("HERMES_MEET_URL", "https://meet.google.com/abc-defg-hij")
+    monkeypatch.setenv("HERMES_MEET_OUT_DIR", str(tmp_path / "out"))
+
+    # no avatar configured -> no capture flag
+    monkeypatch.delenv("HERMES_MEET_CAMERA_FILE", raising=False)
+    assert meet_bot.run_bot() == 4
+    assert not any(a.startswith("--use-file-for-fake-video-capture") for a in launched[0]["args"])
+
+    # avatar configured -> flag carries the path, fake device still serves the silent mic
+    cam = tmp_path / "avatar.y4m"
+    cam.write_bytes(b"Y4M")
+    monkeypatch.setenv("HERMES_MEET_CAMERA_FILE", str(cam))
+    assert meet_bot.run_bot() == 4
+    assert "--use-file-for-fake-video-capture=" + str(cam) in launched[1]["args"]
+    assert "--use-fake-device-for-media-stream" in launched[1]["args"]

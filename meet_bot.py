@@ -10,6 +10,7 @@ Debug: ``HERMES_MEET_URL=... HERMES_MEET_OUT_DIR=./meet-out HERMES_MEET_HEADED=1
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,6 +67,30 @@ def _quiet(fn, *args, **kwargs):
         return None
 
 
+# Meet etiqueta la voz de la propia sesión con «Tú» / «You» (verificado en el DOM real, es-419).
+_SELF_SPEAKER_NAMES = {"you", "tú", "tu", "você", "voce"}
+
+
+def _speaker_identity(avatar: str = "", participant_id: str = "") -> str:
+    """Identificador estable y corto del hablante de una fila de subtítulo.
+
+    Meet NO expone un id de participante en la fila de subtítulos (verificado en vivo: la fila
+    ``div.nMcdL`` sólo trae el nombre visible y un ``<img class="Z6byG r6DyN">`` con la foto de
+    perfil). Lo que sí es único por cuenta de Google es la URL de ese avatar
+    (``lh3.googleusercontent.com/a/<id>=s192-c-mo``), así que se deriva de ahí un hash corto; si
+    algún día la fila trae ``data-participant-id`` se usa ese id tal cual. Sin nada, cadena vacía:
+    la línea se escribe como antes, sólo con el nombre."""
+    if participant_id:
+        return str(participant_id).strip()
+    url = (avatar or "").strip()
+    if not url:
+        return ""
+    # La URL del avatar puede traer parámetros de tamaño que cambian (?sz=, =s192-c-mo); se
+    # normaliza quedándose con el camino, que es lo que identifica la foto/cuenta.
+    base = url.split("?", 1)[0].split("=", 1)[0] if "googleusercontent.com" in url else url.split("?", 1)[0]
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:10]
+
+
 # status.json keys in file order → _BotState attribute + initial value.
 _STATUS_FIELDS = (
     ("meetingId", "meeting_id", None), ("url", "url", None), ("inCall", "in_call", False),
@@ -100,18 +126,32 @@ class _BotState:
         out_dir.mkdir(parents=True, exist_ok=True)
         self._flush()
 
-    def record_caption(self, speaker: str, text: str) -> None:
-        """Append a caption line unless this exact (speaker, text) was already seen."""
+    def record_caption(self, speaker: str, text: str, *, avatar: str = "",
+                       participant_id: str = "") -> None:
+        """Append a caption line unless this exact (speaker, identity, text) was already seen.
+
+        Meet no expone identidad en la fila de subtítulo, así que ``avatar`` (URL de la foto de
+        perfil, única por cuenta de Google) y ``participant_id`` (``data-participant-id`` cuando
+        aparece) son lo único que permite distinguir dos hablantes con el MISMO nombre visible —
+        el bot entra con la cuenta del dueño y los dos tiles dicen igual. El nombre se conserva
+        tal cual; la identidad estable se añade como ``(id=…)`` y el detalle va a ``transcript.jsonl``."""
         speaker, text = (speaker or "").strip() or "Unknown", (text or "").strip()
-        key = f"{speaker}|{text}"
+        sid = _speaker_identity(avatar, participant_id)
+        key = f"{speaker}|{sid}|{text}"
         if not text or key in self._seen:
             return
         self._seen.add(key)
         self.transcript_lines += 1
         self.last_caption_at = time.time()
         ts = time.strftime("%H:%M:%S", time.localtime(self.last_caption_at))
+        tag = f" (id={sid})" if sid else ""
         with self.transcript_path.open("a", encoding="utf-8") as f:
-            f.write(f"[{ts}] {speaker}: {text}\n")
+            f.write(f"[{ts}] {speaker}{tag}: {text}\n")
+        with (self.out_dir / "transcript.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": ts, "speaker": speaker, "id": sid, "avatar": avatar or None,
+                                "participantId": participant_id or None, "text": text,
+                                "self": speaker.strip().lower() in _SELF_SPEAKER_NAMES},
+                               ensure_ascii=False) + "\n")
         self._flush()
 
     def _flush(self) -> None:
@@ -139,13 +179,38 @@ _CAPTION_OBSERVER_JS = r"""
                           'div[jsname="YSxPC"], ' +  // legacy
                           'div[jsname="tgaKEf"]';    // current (Apr 2026)
 
-  function pushEntry(speaker, text) {
+  function pushEntry(speaker, text, ident) {
     if (!text || !text.trim()) return;
+    const id = ident || {};
     window.__hermesMeetQueue.push({
       ts: Date.now(),
       speaker: (speaker || '').trim(),
       text: text.trim(),
+      avatar: id.avatar || '',
+      participantId: id.participantId || '',
     });
+  }
+
+  // Identidad de la fila. Meet (es-419, 2026-12) NO pone data-participant-id ni ningún data-* de
+  // identidad en la fila de subtítulos: sólo el nombre visible y un <img class="Z6byG r6DyN"> con
+  // la foto de perfil, cuya URL es única por cuenta de Google. Se lee igual cualquier
+  // data-participant-id que Meet llegue a exponer en la fila o en un ancestro, y los data-* de la
+  // fila se mandan crudos para poder auditar qué expone Meet.
+  function rowIdentity(row) {
+    const out = {avatar: '', participantId: '', attrs: {}};
+    try {
+      const img = row.querySelector('img');
+      if (img) out.avatar = img.getAttribute('src') || '';
+      const direct = row.getAttribute && row.getAttribute('data-participant-id');
+      const holder = direct ? row : (row.closest ? row.closest('[data-participant-id]') : null);
+      if (holder) out.participantId = holder.getAttribute('data-participant-id') || '';
+      if (row.attributes) {
+        for (const a of row.attributes) {
+          if (a && a.name && a.name.indexOf('data-') === 0) out.attrs[a.name] = a.value;
+        }
+      }
+    } catch (e) { /* la identidad es best-effort: nunca debe tumbar la captura */ }
+    return out;
   }
 
   function scan(root) {
@@ -158,12 +223,12 @@ _CAPTION_OBSERVER_JS = r"""
       rows.forEach((row) => {
         const spkEl = row.querySelector('div.KcIKyf, span.NWpY1d, div.zs7s8d, span[jsname="YSxPC"]');
         const txtEl = row.querySelector('div.ygicle, .VbkSUe, div.bh44bd, span[jsname="tgaKEf"], div.iTTPOb');
-        pushEntry(spkEl ? spkEl.innerText : '', txtEl ? txtEl.innerText : row.innerText);
+        pushEntry(spkEl ? spkEl.innerText : '', txtEl ? txtEl.innerText : row.innerText, rowIdentity(row));
       });
       return;
     }
     // Fallback: treat the whole region's innerText as one anonymous line.
-    pushEntry('', (root.innerText || '').split('\n').filter(Boolean).pop());
+    pushEntry('', (root.innerText || '').split('\n').filter(Boolean).pop(), null);
   }
 
   function attach() {
@@ -505,6 +570,28 @@ def _is_own_echo(speaker: str, bot_guest_name: str) -> bool:
     return s in {bot_guest_name.strip().lower(), "you", "tú"}
 
 
+def _wake_speaker_allowed(speaker: str, cfg) -> bool:
+    """Whether *speaker* may wake the bot with the wake word.
+
+    ``HERMES_MEET_WAKE_SPEAKER`` names the ONE person whose wake word the bot obeys; unset or empty
+    (the default) means anybody in the call can wake it. The comparison is on the visible caption
+    name, case- and accent-insensitive, because that is the only name Meet puts on the caption row;
+    ``Tú``/``You`` (the bot's own voice) is already filtered by ``_is_own_echo`` before this runs.
+    A speaker Meet could not attribute (empty/unknown) never matches a configured name, so a
+    configured speaker that is silent/unrecognised simply does not wake the bot."""
+    allowed = (getattr(cfg, "wake_speaker", "") or "").strip()
+    if not allowed:
+        return True
+    return _fold(speaker) == _fold(allowed)
+
+
+def _fold(value: str) -> str:
+    """Case- and accent-insensitive key for a display name (``Álvaro`` → ``alvaro``)."""
+    stripped = "".join(ch for ch in unicodedata.normalize("NFD", (value or "").strip().lower())
+                       if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", stripped)
+
+
 def _enqueue_ask(out_dir: Path, question: str) -> str:
     """Queue a wake-word turn: the model answers ``question`` out loud instead of reading a script."""
     from ._jsonfile import say_queue_lock
@@ -695,6 +782,8 @@ def _config_from_env() -> _BotConfig:
         realtime_instructions=env("HERMES_MEET_REALTIME_INSTRUCTIONS", ""),
         greeting=env("HERMES_MEET_GREETING", "").strip(),
         wake_word=env("HERMES_MEET_WAKE_WORD", "hermes").strip().lower(),
+        # Nombre de la ÚNICA persona cuya wake word despierta al bot; vacío = cualquiera en la llamada.
+        wake_speaker=env("HERMES_MEET_WAKE_SPEAKER", "").strip(),
         lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")),
         camera_file=camera_file)
 
@@ -1072,6 +1161,11 @@ _DOM_DEBUG_JS = r"""
     video: (() => { const v = t.querySelector('video');
                     return v ? {w: v.videoWidth, h: v.videoHeight, rs: v.readyState} : null; })(),
     text: (t.innerText || '').replace(/\s+/g, ' ').slice(0, 140),
+    // ¿El tile expone la MISMA foto de perfil que la fila de subtítulo? Es lo que permitiría mapear
+    // fila → tile (y de ahí a spaces/…/devices/N) sin adivinar por nombre.
+    avatars: [...t.querySelectorAll('img')].map(i => i.getAttribute('src') || '').slice(0, 5),
+    dataAttrs: Object.fromEntries([...t.attributes].filter(a => a.name.startsWith('data-'))
+                                   .map(a => [a.name, a.value])),
   }));
   const region = document.querySelector(
     '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="ubtítulo" i], ' +
@@ -1085,7 +1179,17 @@ _DOM_DEBUG_JS = r"""
     const rows = [...region.querySelectorAll('div')]
       .filter(d => d.children.length && (d.innerText || '').trim().length < 300)
       .slice(0, 6);
-    out.captionRows = rows.map(r => ({ cls: r.className || '', html: r.outerHTML.slice(0, 1200) }));
+    out.captionRows = rows.map(r => ({
+      cls: r.className || '',
+      html: r.outerHTML.slice(0, 1200),
+      // Identidad que la fila expone: avatar (URL única por cuenta) + cualquier data-* de la fila.
+      avatar: (r.querySelector('img') ? (r.querySelector('img').getAttribute('src') || '') : ''),
+      dataAttrs: Object.fromEntries([...r.attributes].filter(a => a.name.startsWith('data-'))
+                                     .map(a => [a.name, a.value])),
+      // ¿Hay un data-participant-id en la fila o en algún ancestro? (Meet no lo pone hoy.)
+      participantId: (() => { const h = r.closest('[data-participant-id]');
+                              return h ? h.getAttribute('data-participant-id') : null; })(),
+    }));
   }
   return out;
 })()
@@ -1277,13 +1381,18 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             for entry in (e for e in (queued if isinstance(queued, list) else ()) if isinstance(e, dict)):
                 speaker = str(entry.get("speaker", ""))
                 text = str(entry.get("text", ""))
-                state.record_caption(speaker=speaker, text=text)
+                avatar = str(entry.get("avatar", "") or "")
+                participant_id = str(entry.get("participantId", "") or "")
+                state.record_caption(speaker=speaker, text=text, avatar=avatar,
+                                     participant_id=participant_id)
                 # Wake word: a human called the bot by name — it must always answer. Captions grow as
                 # the person speaks, so the pending text keeps updating and is answered once it settles.
                 # Meet attributes our own fake-mic audio to our display name (or "You"); everything else,
                 # "Unknown" included, is somebody in the room. The echo window covers our own playback.
+                # HERMES_MEET_WAKE_SPEAKER restricts who may wake the bot: empty (default) = anyone.
                 if (realtime and wake and _mentions_wake(text, wake)
                         and not _is_own_echo(speaker, cfg.guest_name)
+                        and _wake_speaker_allowed(speaker, cfg)
                         and now >= (state.speaking_until or 0.0)):
                     pending_wake = {"text": text, "at": now}
                 # Barge-in: a real human spoke while we may be generating audio.

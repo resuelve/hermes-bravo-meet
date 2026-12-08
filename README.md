@@ -118,6 +118,7 @@ joins silently), and the per-join arguments win over the environment.
 |---|---|---|
 | `HERMES_MEET_GREETING` | Text the bot says once it is admitted **and** its mic is confirmed open. Supports `{saludo}` (buenos días/tardes/noches), `{dia}`, `{fecha}` and `{hora}` in Mexico City time. Empty = joins without saying anything | `meet_join(greeting=…)`, `hermes meet join --greeting "…"` |
 | `HERMES_MEET_WAKE_WORD` | Word that must always be answered when a person says it in the call (default `hermes`; `""` disables it) | — |
+| `HERMES_MEET_WAKE_SPEAKER` | Visible name of the **only** person whose wake word wakes the bot (case- and accent-insensitive). Unset/empty = anybody in the call can wake it | — |
 | `HERMES_MEET_REALTIME_VOICE` | OpenAI Realtime voice name (default `alloy`) | `meet_join` sets it per profile |
 | `HERMES_MEET_REALTIME_INSTRUCTIONS` | System instructions: scope, language, tone, what it may never do | — |
 | `HERMES_MEET_CAMERA_FILE` | **Ya no existe como interruptor**: la cámara es siempre el avatar `assets/avatar.gif` que viaja dentro del paquete del plugin, servido a Meet como cámara real del sistema (v4l2loopback + ffmpeg). Si no se puede montar, el bot no entra (error explícito) en vez de salir sin cámara | — |
@@ -125,9 +126,16 @@ joins silently), and the per-join arguments win over the environment.
 ### Retención de transcripciones
 
 Cada reunión deja su carpeta en `$HERMES_HOME/workspace/meetings/<meeting-id>/`
-(`transcript.txt`, `status.json`, `bot.log`, `say_*.jsonl`, `mic_log.jsonl`,
+(`transcript.txt`, `transcript.jsonl`, `status.json`, `bot.log`, `say_*.jsonl`, `mic_log.jsonl`,
 `screenshot.png` cuando lo pides). Nada se sube a ningún lado y **no hay límite de
 edad por defecto**: se acumulan hasta que las borras.
+
+`transcript.txt` guarda una línea por frase como `[HH:MM:SS] Nombre (id=xxxxxxxxxx): texto`.
+El `id` es la identidad estable del hablante cuando Meet la expone: hoy la fila de subtítulos
+sólo trae el nombre visible y el avatar (URL única por cuenta de Google), así que el id es un
+hash corto de esa URL — esto distingue a dos participantes con el **mismo** nombre visible.
+`transcript.jsonl` lleva el detalle por línea (`speaker`, `id`, `avatar`, `participantId`,
+`self`, `text`).
 
 ```bash
 hermes meet clean --older-than 7d --dry-run   # qué se borraría

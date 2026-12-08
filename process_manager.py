@@ -115,7 +115,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     out = out_dir or (_root() / meeting_id)
     out.mkdir(parents=True, exist_ok=True)
     # Wipe stale files from a previous run of this meeting id.
-    for name in ("transcript.txt", "status.json"):
+    for name in ("transcript.txt", "transcript.jsonl", "status.json"):
         with contextlib.suppress(OSError):
             (out / name).unlink()
     # The bot acts for the served profile: its home, none of the launch profile's .env residue, no
@@ -161,6 +161,12 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
             _v = get_secret("HERMES_MEET_GREETING")
             if _v:
                 env["HERMES_MEET_GREETING"] = _v
+        # Quién puede despertar al bot con la wake word (vacío = cualquiera). Mismo camino que la voz
+        # y las instrucciones: se resuelve una vez desde el .env del perfil y persiste entre joins.
+        if "HERMES_MEET_WAKE_SPEAKER" not in env:
+            _v = get_secret("HERMES_MEET_WAKE_SPEAKER")
+            if _v:
+                env["HERMES_MEET_WAKE_SPEAKER"] = _v
     except Exception:
         pass
     log_path = out / "bot.log"

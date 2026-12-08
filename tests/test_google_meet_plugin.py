@@ -1260,3 +1260,104 @@ def test_clean_removes_old_meetings_keeps_the_active_one_and_honours_dry_run(tmp
     assert fresh.is_dir() and active.is_dir()
     assert (root / "auth.json").exists()  # jamás se toca la sesión de Google
     assert {Path(k["path"]).name for k in done["kept"]} >= {"fresh-meeting", "active-meeting"}
+
+
+# ---------------------------------------------------------------------------
+# Identidad del hablante por línea de subtítulo
+# ---------------------------------------------------------------------------
+
+def test_speaker_identity_prefers_participant_id_then_avatar_hash():
+    """Meet no expone id de participante en la fila de subtítulos: la identidad estable sale del
+    avatar (URL única por cuenta de Google) y, si algún día aparece, del data-participant-id."""
+    from google_meet_plugin import meet_bot
+
+    avatar = "https://lh3.googleusercontent.com/a/ACg8ocLFdPF-oRTqK_9OAQkUkfXQJmQFk9m2mXYCf5Gebm2IsJbh1she=s192-c-mo"
+    sid = meet_bot._speaker_identity(avatar)
+    assert sid and len(sid) == 10
+    # Estable: el mismo avatar con otro tamaño de imagen da el mismo id.
+    assert meet_bot._speaker_identity(avatar.replace("=s192-c-mo", "=s96-c")) == sid
+    # Distingue dos participantes con el MISMO nombre visible y distinto avatar.
+    other = avatar.replace("ACg8ocLFdPF", "ACg8ocZZZZ")
+    assert meet_bot._speaker_identity(other) != sid
+    # Un data-participant-id presente gana sobre el avatar.
+    assert meet_bot._speaker_identity(avatar, "spaces/W96HjAjdItAB/devices/200") == \
+        "spaces/W96HjAjdItAB/devices/200"
+    # Sin nada que identificar: cadena vacía (la línea se escribe como antes).
+    assert meet_bot._speaker_identity() == ""
+    assert meet_bot._speaker_identity("", "") == ""
+
+
+def test_record_caption_writes_identity_per_line(tmp_path):
+    """Cada línea guarda nombre + id estable en transcript.txt y el detalle en transcript.jsonl;
+    dos hablantes con el MISMO nombre visible ya no se deduplican entre sí."""
+    from google_meet_plugin import meet_bot
+
+    state = meet_bot._BotState(out_dir=tmp_path, meeting_id="abc-defg-hij",
+                               url="https://meet.google.com/abc-defg-hij")
+    a = "https://lh3.googleusercontent.com/a/ACg8ocLFdPF-oRTqK_9OAQkUkfXQJmQFk9m2mXYCf5Gebm2IsJbh1she=s192-c-mo"
+    b = "https://lh3.googleusercontent.com/a/ACg8ocZZZZ-otro=s192-c-mo"
+
+    state.record_caption("Alvaro Lizama Molina", "hola", avatar=a)
+    state.record_caption("Alvaro Lizama Molina", "hola", avatar=b)  # mismo nombre, otra persona
+    state.record_caption("Alvaro Lizama Molina", "hola", avatar=a)  # duplicado real → se ignora
+    state.record_caption("Tú", "soy el bot", avatar=a)
+
+    txt = (tmp_path / "transcript.txt").read_text(encoding="utf-8")
+    ids = [ln for ln in txt.splitlines() if "(id=" in ln]
+    assert len(ids) == 3
+    assert txt.count("Alvaro Lizama Molina (id=") == 2
+    assert "Tú (id=" in txt
+
+    rows = [json.loads(ln) for ln in (tmp_path / "transcript.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["speaker"] for r in rows] == ["Alvaro Lizama Molina", "Alvaro Lizama Molina", "Tú"]
+    assert rows[0]["id"] != rows[1]["id"]           # mismo nombre, ids distintos
+    assert rows[0]["avatar"] == a and rows[1]["avatar"] == b
+    assert rows[2]["self"] is True and rows[0]["self"] is False
+    assert state.transcript_lines == 3
+
+
+def test_record_caption_without_identity_keeps_the_old_line_format(tmp_path):
+    """Sin avatar ni participant id la línea se escribe exactamente como antes (compatibilidad)."""
+    from google_meet_plugin import meet_bot
+
+    state = meet_bot._BotState(out_dir=tmp_path, meeting_id="abc-defg-hij",
+                               url="https://meet.google.com/abc-defg-hij")
+    state.record_caption("Alice", "Hey everyone")
+    state.record_caption("Alice", "Hey everyone")  # dup — ignorado
+    txt = (tmp_path / "transcript.txt").read_text(encoding="utf-8")
+    assert "Alice: Hey everyone" in txt and "(id=" not in txt
+    assert txt.count("Alice: Hey everyone") == 1
+
+
+def test_caption_observer_reads_avatar_and_participant_id_from_the_row():
+    """El observer de subtítulos debe sacar el avatar de la fila (y cualquier data-participant-id
+    en la fila o en un ancestro) y mandarlo en cada entrada de la cola."""
+    from google_meet_plugin import meet_bot
+
+    js = meet_bot._CAPTION_OBSERVER_JS
+    assert "rowIdentity" in js
+    assert "data-participant-id" in js
+    assert "avatar: id.avatar" in js and "participantId: id.participantId" in js
+    # La entrada sigue llevando speaker/text (contrato del drain loop).
+    assert "speaker:" in js and "text:" in js
+
+
+def test_wake_speaker_restricts_who_can_wake_the_bot(tmp_path, monkeypatch):
+    """HERMES_MEET_WAKE_SPEAKER: sólo esa persona despierta al bot; sin configurar, cualquiera."""
+    from google_meet_plugin import meet_bot
+
+    cfg_any = meet_bot._BotConfig(wake_speaker="")
+    assert meet_bot._wake_speaker_allowed("Alvaro Lizama Molina", cfg_any) is True
+    assert meet_bot._wake_speaker_allowed("", cfg_any) is True
+
+    cfg_one = meet_bot._BotConfig(wake_speaker="Alvaro Lizama Molina")
+    assert meet_bot._wake_speaker_allowed("Alvaro Lizama Molina", cfg_one) is True
+    assert meet_bot._wake_speaker_allowed("álvaro  lizama molina", cfg_one) is True  # acentos/espacios
+    assert meet_bot._wake_speaker_allowed("Otra Persona", cfg_one) is False
+    assert meet_bot._wake_speaker_allowed("", cfg_one) is False
+    assert meet_bot._wake_speaker_allowed("Unknown", cfg_one) is False
+
+    monkeypatch.setenv("HERMES_MEET_WAKE_SPEAKER", "  Alvaro Lizama Molina  ")
+    assert meet_bot._config_from_env().wake_speaker == "Alvaro Lizama Molina"
+    monkeypatch.delenv("HERMES_MEET_WAKE_SPEAKER")
+    assert meet_bot._config_from_env().wake_speaker == ""

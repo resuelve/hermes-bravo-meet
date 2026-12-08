@@ -122,6 +122,24 @@ joins silently), and the per-join arguments win over the environment.
 | `HERMES_MEET_REALTIME_INSTRUCTIONS` | System instructions: scope, language, tone, what it may never do | — |
 | `HERMES_MEET_CAMERA_FILE` | **Ya no existe como interruptor**: la cámara es siempre el avatar `assets/avatar.gif` que viaja dentro del paquete del plugin, servido a Meet como cámara real del sistema (v4l2loopback + ffmpeg). Si no se puede montar, el bot no entra (error explícito) en vez de salir sin cámara | — |
 
+### Retención de transcripciones
+
+Cada reunión deja su carpeta en `$HERMES_HOME/workspace/meetings/<meeting-id>/`
+(`transcript.txt`, `status.json`, `bot.log`, `say_*.jsonl`, `mic_log.jsonl`,
+`screenshot.png` cuando lo pides). Nada se sube a ningún lado y **no hay límite de
+edad por defecto**: se acumulan hasta que las borras.
+
+```bash
+hermes meet clean --older-than 7d --dry-run   # qué se borraría
+hermes meet clean --older-than 7d             # borra lo más viejo que 7 días
+hermes meet clean --older-than 24h            # 30m, 24h, 7d, 2w
+hermes meet clean --all                       # todas las terminadas, sin importar edad
+```
+
+La edad de una reunión es la de su archivo más nuevo (una llamada larga nunca se corta
+a la mitad), la reunión activa no se toca nunca, `auth.json` tampoco, y `--dry-run` solo
+informa. Cada arranque de la misma URL reinicia su `transcript.txt`.
+
 ## Remote node host
 
 On the node machine (e.g. user's Mac with a signed-in Chrome):

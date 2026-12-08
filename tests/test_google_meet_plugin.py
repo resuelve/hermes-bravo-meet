@@ -19,6 +19,7 @@ import json
 import os
 import re
 import signal
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1205,3 +1206,57 @@ def test_bot_serves_the_avatar_through_the_system_virtual_camera(_isolate_home, 
     monkeypatch.setattr(meet_bot, "_ensure_virtual_camera", _boom)
     assert meet_bot.run_bot() == 4
     assert len(launched) == 1
+
+
+# ---------------------------------------------------------------------------
+# Retención de transcripciones (hermes meet clean)
+# ---------------------------------------------------------------------------
+
+def test_parse_age_accepts_the_documented_periods():
+    from google_meet_plugin.process_manager import parse_age
+
+    assert parse_age("30m") == 1800 and parse_age("24h") == 86400
+    assert parse_age("7d") == 604800 and parse_age("2w") == 1209600 and parse_age("90s") == 90
+    for bad in ("", "7", "d7", "una semana"):
+        try:
+            parse_age(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"debió rechazar {bad!r}")
+
+
+def test_clean_removes_old_meetings_keeps_the_active_one_and_honours_dry_run(tmp_path, monkeypatch):
+    """La edad de una reunión es su archivo más nuevo; la activa nunca se borra; --dry-run no toca."""
+    import os
+
+    from google_meet_plugin import process_manager as pm
+
+    root = tmp_path / "meetings"
+    old = root / "old-meeting"
+    fresh = root / "fresh-meeting"
+    active = root / "active-meeting"
+    for d in (old, fresh, active):
+        d.mkdir(parents=True)
+        (d / "transcript.txt").write_text("[10:00:00] Álvaro: hola\n", encoding="utf-8")
+    now = time.time()
+    for name in ("transcript.txt",):
+        for d, age in ((old, 30 * 86400), (fresh, 60), (active, 30 * 86400)):
+            os.utime(d / name, (now - age, now - age))
+    (root / "auth.json").write_text("{}", encoding="utf-8")
+    stale_avatar = root / "avatar.y4m"
+    stale_avatar.write_bytes(b"x" * 10)
+    os.utime(stale_avatar, (now - 40 * 86400, now - 40 * 86400))
+
+    monkeypatch.setattr(pm, "_root", lambda: root)
+    monkeypatch.setattr(pm, "_read_active", lambda: {"out_dir": str(active)})
+
+    planned = pm.clean(older_than="7d", dry_run=True)
+    assert old.is_dir() and stale_avatar.exists()  # nada se tocó
+    assert {Path(r["path"]).name for r in planned["removed"]} == {"old-meeting", "avatar.y4m"}
+    assert planned["freedBytes"] > 0
+
+    done = pm.clean(older_than="7d")
+    assert not old.exists() and not stale_avatar.exists()
+    assert fresh.is_dir() and active.is_dir()
+    assert (root / "auth.json").exists()  # jamás se toca la sesión de Google
+    assert {Path(k["path"]).name for k in done["kept"]} >= {"fresh-meeting", "active-meeting"}

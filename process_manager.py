@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -269,3 +270,81 @@ def stop(*, reason: str = "requested") -> dict[str, Any]:
     _active_file().unlink(missing_ok=True)
     return {"ok": True, "reason": reason, "meetingId": active.get("meeting_id"),
             "transcriptPath": str(Path(out_dir) / "transcript.txt") if out_dir else None}
+
+
+_AGE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*$", re.IGNORECASE)
+_AGE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+# Restos del enfoque viejo de cámara (y4m suelto en la raíz): no son de ninguna reunión.
+_STRAY_FILES = ("avatar.gif", "avatar.y4m")
+
+
+def parse_age(text: str) -> float:
+    """``7d`` / ``24h`` / ``30m`` / ``2w`` / ``90s`` → segundos."""
+    m = _AGE_RE.match(text or "")
+    if not m:
+        raise ValueError(f"periodo inválido: {text!r} (usa 7d, 24h, 30m, 2w o 90s)")
+    return float(m.group(1)) * _AGE_UNITS[m.group(2).lower()]
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        with contextlib.suppress(OSError):
+            if p.is_file():
+                total += p.stat().st_size
+    return total
+
+
+def _dir_newest_mtime(path: Path) -> float:
+    """La edad de una carpeta es la de su archivo más nuevo (no la del directorio, que cambia al
+    listarlo o al escribir temporales). Sin archivos, vale la del propio directorio."""
+    newest = None
+    for p in path.rglob("*"):
+        with contextlib.suppress(OSError):
+            if p.is_file():
+                newest = p.stat().st_mtime if newest is None else max(newest, p.stat().st_mtime)
+    return newest if newest is not None else path.stat().st_mtime
+
+
+def clean(*, older_than: str = "7d", dry_run: bool = False, everything: bool = False) -> dict[str, Any]:
+    """Delete meeting folders (transcripts included) older than a period.
+
+    A folder's age is its newest file, so a long call is never cut in half; the active meeting is
+    never touched. ``everything=True`` ignores the age. ``dry_run`` only reports. Also sweeps the
+    stray avatar files an older camera approach left at the root of ``workspace/meetings``.
+    """
+    root = _root()
+    if not root.is_dir():
+        return {"ok": True, "root": str(root), "removed": [], "freedBytes": 0, "dryRun": dry_run}
+    cutoff = parse_age(older_than) if not everything else None
+    now = time.time()
+    active = _read_active() or {}
+    active_dir = Path(active["out_dir"]).resolve() if active.get("out_dir") else None
+    removed, kept = [], []
+    for entry in sorted(root.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        is_stray = entry.is_file() and entry.name in _STRAY_FILES
+        if entry.is_dir():
+            newest = _dir_newest_mtime(entry)
+        elif is_stray:
+            newest = entry.stat().st_mtime
+        else:
+            continue  # auth.json y demás: nunca se tocan
+        if entry.resolve() == active_dir:
+            kept.append({"path": str(entry), "reason": "reunión activa"})
+            continue
+        age = now - newest
+        if cutoff is not None and age < cutoff:
+            kept.append({"path": str(entry), "reason": f"más reciente que {older_than}", "ageSeconds": int(age)})
+            continue
+        size = entry.stat().st_size if entry.is_file() else _dir_bytes(entry)
+        removed.append({"path": str(entry), "bytes": size, "ageSeconds": int(age)})
+        if not dry_run:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    entry.unlink()
+    return {"ok": True, "root": str(root), "dryRun": dry_run, "period": "all" if everything else older_than,
+            "removed": removed, "kept": kept, "freedBytes": sum(r["bytes"] for r in removed)}

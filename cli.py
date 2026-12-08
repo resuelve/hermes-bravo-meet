@@ -44,6 +44,7 @@ _SUBCOMMAND_HELP = (
     ("transcript", "Print the scraped transcript"),
     ("say", "Speak text in an active realtime meeting"),
     ("stop", "Leave the current meeting"),
+    ("clean", "Delete old meeting folders (transcripts) by period"),
     ("node", "Manage remote meet node hosts (run/list/approve/remove/status/ping)"))
 
 
@@ -67,6 +68,12 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--node", default=None,
                            help="remote node name, or 'auto' to use the sole registered node")
     p["transcript"].add_argument("--last", type=int, default=None)
+    p["clean"].add_argument("--older-than", default="7d", metavar="PERIODO",
+                            help="borra reuniones más viejas que esto: 30m, 24h, 7d, 2w (por defecto 7d)")
+    p["clean"].add_argument("--all", action="store_true",
+                            help="borra todas las reuniones terminadas, sin importar la edad")
+    p["clean"].add_argument("--dry-run", action="store_true",
+                            help="solo informa qué se borraría, sin tocar nada")
     p["say"].add_argument("text", help="what to say")
     p["say"].add_argument("--node", default=None)
     _register_node_cli(p["node"])
@@ -83,13 +90,15 @@ _DISPATCH = {
     "transcript": lambda a: _cmd_transcript(last=a.last),
     "say": lambda a: _cmd_say(text=a.text, node=a.node),
     "stop": lambda a: _print_result(pm.stop(reason="hermes meet stop")),
+    "clean": lambda a: _print_result(pm.clean(older_than=a.older_than, dry_run=a.dry_run,
+                                              everything=a.all)),
     "node": node_command}  # node subparsers are required=True, so a sub-command is always present
 
 
 def meet_command(args: argparse.Namespace) -> int:
     sub = args.meet_command
     if not sub:
-        print("usage: hermes meet {setup,auth,join,status,transcript,say,stop,node}")
+        print("usage: hermes meet {setup,auth,join,status,transcript,say,stop,clean,node}")
         return 2
     handler = _DISPATCH.get(sub)
     if handler is None:

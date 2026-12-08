@@ -82,7 +82,7 @@ Run `hermes meet setup` to preflight local prereqs.
 
 1. **Join** — call `meet_join(url=..., mode=..., node=...)`. Returns immediately.
 2. **Announce yourself** — no auto-consent. Say (in whatever channel the user is watching): "A Hermes agent bot is in this call taking notes."
-3. **Poll** — `meet_status()` for liveness, `meet_transcript(last=20)` for recent captions. Don't re-read the whole transcript every turn.
+3. **Poll** — `meet_status()` for liveness and the built-in live monitor (`activity`: who is in the call, the meeting phase, the last captions), `meet_transcript(last=20)` for detail. The bot publishes the monitor by itself every ~15 s — no watcher to start. Don't re-read the whole transcript every turn.
 4. **Speak (realtime only)** — `meet_say(text="...")` queues text for TTS. The speech lags by ~2s. Don't spam it.
 5. **Leave** — `meet_leave()` when done, or set `duration="30m"` on `meet_join` for auto-leave.
 6. **Follow up** — read `meet_transcript()` in full, summarize, and use regular tools to send the recap, file issues, schedule followups.
@@ -129,6 +129,7 @@ Run `hermes meet setup` to preflight local prereqs.
 | `lastBargeInAt` | Timestamp of the most recent `response.cancel` sent. |
 | `leaveReason` | `duration_expired`, `lobby_timeout`, `denied`, `call_ended` (the call is over), `removed` (a participant removed the bot), `alone` (everyone else left 2 minutes ago), `page_closed`, or null. |
 | `error` | Last error (soft — bot may still be running). |
+| `activity` | Live monitor, refreshed every ~15 s with no agent action: `phase` (`joining`/`lobby`/`in_call`/`alone`/`removed`/`call_ended`/`ended`), `participants` (`count` = raw `[data-participant-id]` tiles, `names`, `humans` = count minus the bot's own `Tú`/`You` tile), `activity` (`recent` last 8 captions, `snippet` one-line summary, `secondsSinceCaption`) and a one-line `summary`. Written to `activity.json` in the meeting dir; absent until the bot's first tick. |
 
 ## Transcript location
 

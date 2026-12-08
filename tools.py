@@ -78,7 +78,11 @@ MEET_JOIN_SCHEMA = _schema(
 MEET_STATUS_SCHEMA = _schema(
     "meet_status",
     "Report the current Meet session state — whether the bot is alive, has joined, is sitting "
-    "in the lobby, number of transcript lines captured, and last-caption timestamp.",
+    "in the lobby, number of transcript lines captured, and last-caption timestamp. Includes the "
+    "default live monitor (`activity`): participants present (raw tile count + names), the last "
+    "captions / one-line snippet of what is being said, and the meeting phase "
+    "(joining / lobby / in_call / alone / removed / call_ended / ended). The monitor refreshes "
+    "on its own every ~15 s while a meeting is active — no extra tool call or watcher needed.",
     {"node": _NODE_PROP})
 
 MEET_TRANSCRIPT_SCHEMA = _schema(

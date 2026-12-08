@@ -113,7 +113,8 @@ _STATUS_FIELDS = (
     ("micUnmuteStuck", "mic_unmute_stuck", False), ("participants", "participants", None),
     ("cameraOn", "camera_on", None), ("cameraState", "camera_state", None),
     ("cameraDevice", "camera_device", None),
-    ("cameraProbe", "camera_probe", None))
+    ("cameraProbe", "camera_probe", None),
+    ("activityPath", "activity_path", None))
 
 
 class _BotState:
@@ -122,7 +123,9 @@ class _BotState:
     def __init__(self, out_dir: Path, meeting_id: str, url: str):
         self.__dict__.update({attr: default for _, attr, default in _STATUS_FIELDS if attr})
         self.__dict__.update(out_dir=out_dir, meeting_id=meeting_id, url=url, _seen=set(),  # seen "speaker|text"
-                             transcript_path=out_dir / "transcript.txt", status_path=out_dir / "status.json")
+                             _recent=[],  # ventana rodante de captions para activity.json (monitor default)
+                             transcript_path=out_dir / "transcript.txt", status_path=out_dir / "status.json",
+                             activity_path=out_dir / "activity.json")
         out_dir.mkdir(parents=True, exist_ok=True)
         self._flush()
 
@@ -152,11 +155,18 @@ class _BotState:
                                 "participantId": participant_id or None, "text": text,
                                 "self": speaker.strip().lower() in _SELF_SPEAKER_NAMES},
                                ensure_ascii=False) + "\n")
+        # Ventana rodante para el monitor: las últimas captions sin leer el transcript entero.
+        self._recent.append({"at": self.last_caption_at, "clock": ts, "speaker": speaker,
+                             "id": sid or None, "text": text,
+                             "self": speaker.strip().lower() in _SELF_SPEAKER_NAMES})
+        del self._recent[:-_ACTIVITY_RECENT_CAPTIONS]
         self._flush()
 
     def _flush(self) -> None:
         data = {key: getattr(self, attr) if attr else None for key, attr, _ in _STATUS_FIELDS}
-        data.update(transcriptPath=str(self.transcript_path), pid=os.getpid())  # keeps table key order
+        # Paths como texto: ``activityPath``/``transcriptPath`` son Path en memoria y JSON no los serializa.
+        data.update(transcriptPath=str(self.transcript_path), activityPath=str(self.activity_path),
+                    pid=os.getpid())  # keeps table key order
         atomic_json_write(self.status_path, data)
 
     def set(self, **kwargs) -> None:
@@ -1226,6 +1236,116 @@ def _dump_dom_debug(page, out_dir: Path) -> None:
         _log_mic_event(out_dir, "dump_failed", None, {"error": str(e)})
 
 
+# ---------------------------------------------------------------------------
+# Monitor por defecto de la reunión (activity.json)
+# ---------------------------------------------------------------------------
+# No lo dispara el agente: mientras hay reunión, el drain loop escribe un estado vivo cada
+# ``_ACTIVITY_INTERVAL_S`` con quién está, qué se está diciendo y en qué fase va la llamada. El
+# filesystem sigue siendo el único IPC (activity.json en $HERMES_MEET_OUT_DIR); ``meet_status`` lo lee.
+_ACTIVITY_INTERVAL_S = 15.0
+_ACTIVITY_RECENT_CAPTIONS = 8      # ventana rodante que cabe en activity.json
+_ACTIVITY_SNIPPET_CAPTIONS = 3     # cuántas captions se condensan en el resumen de una línea
+
+# leaveReason → fase terminal del monitor (mismos valores que ya publica status.json).
+_PHASE_BY_LEAVE_REASON = {
+    "removed": "removed", "call_ended": "call_ended", "alone": "alone",
+    "lobby_timeout": "lobby_timeout", "denied": "denied", "duration_expired": "ended",
+    "page_closed": "page_closed",
+}
+
+
+def _meeting_phase(state: "_BotState") -> str:
+    """Fase viva de la reunión: ``joining`` → ``lobby`` → ``in_call`` y, al salir, la razón
+    (``removed`` / ``call_ended`` / ``alone`` / ``ended`` …). ``leave_reason`` manda sobre ``in_call``
+    porque puede haber quedado True cuando Meet ya sacó al bot."""
+    if state.leave_reason:
+        return _PHASE_BY_LEAVE_REASON.get(state.leave_reason, "ended")
+    if state.exited:
+        return "exited"
+    if state.in_call:
+        return "in_call"
+    if state.lobby_waiting:
+        return "lobby"
+    return "joining"
+
+
+def _is_self_tile(name: str) -> bool:
+    """El tile/la caption de la propia sesión: Meet la etiqueta «Tú» / «You» / «Você»."""
+    return (name or "").strip().lower() in _SELF_SPEAKER_NAMES
+
+
+def _activity_snapshot(state: "_BotState", *, phase: Optional[str] = None, participants=None,
+                       alone: bool = False, now: Optional[float] = None) -> dict:
+    """Estado vivo de la reunión listo para ``activity.json``: participantes, actividad reciente
+    y fase. Puro (no toca la página) para poder probarlo y para reusarlo al cerrar la reunión."""
+    now = time.time() if now is None else now
+    raw = participants if participants is not None else (state.participants or [])
+    names: list[str] = []
+    for n in raw if isinstance(raw, (list, tuple)) else ():
+        n = str(n).strip()
+        if n and n not in names:
+            names.append(n)  # Meet puede repetir el nombre visible de dos cuentas distintas
+    self_names = [n for n in names if _is_self_tile(n)]
+    humans = [n for n in names if n not in self_names]
+    recent = [dict(r) for r in getattr(state, "_recent", [])][-_ACTIVITY_RECENT_CAPTIONS:]
+    snippet = " | ".join(f"{r.get('speaker') or 'Unknown'}: {r.get('text') or ''}".strip()
+                         for r in recent[-_ACTIVITY_SNIPPET_CAPTIONS:])
+    phase = phase or _meeting_phase(state)
+    since = round(now - state.last_caption_at, 1) if state.last_caption_at else None
+    summary = f"{phase}: {len(names)} tile(s) en la sala"
+    if self_names:
+        summary += f" ({len(humans)} humano(s) + {len(self_names)} propio)"
+    if since is not None:
+        summary += f"; última caption hace {int(since)}s"
+        if snippet:
+            summary += f" — {snippet[:180]}"
+    return {
+        "meetingId": state.meeting_id,
+        "url": state.url,
+        "updatedAt": now,
+        "updatedAtLocal": time.strftime("%H:%M:%S", time.localtime(now)),
+        "phase": phase,
+        "inCall": bool(state.in_call),
+        "lobbyWaiting": bool(state.lobby_waiting),
+        "alone": bool(alone),
+        "leaveReason": state.leave_reason,
+        "participants": {
+            "count": len(names),          # crudo: todos los tiles [data-participant-id]
+            "names": names,
+            "selfDetected": self_names,   # tiles/captions marcados «Tú» / «You»
+            "humans": len(humans),
+            "humanNames": humans,
+            "note": ("count es el crudo de tiles [data-participant-id]; humans descuenta los "
+                     "marcados Tú/You. Con sesión autenticada el tile del bot puede salir con el "
+                     "nombre del dueño y contarse como humano."),
+        },
+        "activity": {
+            "transcriptLines": state.transcript_lines,
+            "lastCaptionAt": state.last_caption_at,
+            "secondsSinceCaption": since,
+            "recent": recent,
+            "snippet": snippet or None,
+        },
+        "summary": summary,
+    }
+
+
+def _write_activity(state: "_BotState", page=None, *, phase: Optional[str] = None,
+                    now: Optional[float] = None) -> dict:
+    """Publica el estado vivo en ``activity.json`` (best-effort: un fallo de disco no tumba la reunión).
+
+    Los participantes salen de ``state.participants`` — la sonda DOM que el drain loop ya corre cada
+    3 s sobre ``[data-participant-id]`` —, así que este tick no añade otra evaluación de página: solo
+    mira si Meet dice «sos el único aquí» para marcar ``alone``. El escaneo pesado sigue siendo uno solo.
+    ``phase``/``now`` se pueden forzar (cierre de la reunión, pruebas)."""
+    alone = False
+    if page is not None and state.in_call:
+        alone = _visible(page.get_by_text(_ALONE_TEXT_RE)) is not None
+    snap = _activity_snapshot(state, phase=phase, alone=alone, now=now)
+    _quiet(atomic_json_write, state.activity_path, snap)
+    return snap
+
+
 def _mic_button_labels(page) -> list:
     """Every aria-label on the page that mentions the microphone, with its visibility — diagnostics for
     "the bot says it is muted and clicking does not help" (hidden panels also carry such buttons)."""
@@ -1262,6 +1382,7 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     deadline = (time.time() + cfg.duration_s) if cfg.duration_s else None
     lobby_deadline = time.time() + cfg.lobby_timeout
     last_admission_check = last_captions_check = last_presence_check = last_mic_check = 0.0
+    last_activity = -float("inf")  # monitor default: primer tick inmediato, luego cada _ACTIVITY_INTERVAL_S
     others_seen, alone_since = False, None
     realtime = bool(rt.get("enabled"))
     wake = (getattr(cfg, "wake_word", "") or "").strip()
@@ -1310,6 +1431,12 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 if now - alone_since >= _ALONE_GRACE_S:
                     state.set(leave_reason="alone")
                     return
+        # Monitor por defecto: quién está, qué se dijo y en qué fase va, cada ~15 s y sin que el
+        # agente dispare nada (activity.json). Va tras la sonda de presencia para publicar los
+        # participantes recién escaneados; existe desde el lobby y sigue tras entrar a la llamada.
+        if (now - last_activity) >= _ACTIVITY_INTERVAL_S:
+            last_activity = now
+            _write_activity(state, page if state.in_call else None, now=now)
         # Mic guard, every tick (not only with presence): the speaker asks for a permit before each
         # utterance, and a muted mic swallows the audio silently — so the state is read and repaired
         # right before speaking, and mirrored in status as ``micMuted``.
@@ -1363,6 +1490,7 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                           camera_on=_read_camera_on(page) if getattr(cfg, "camera_file", "") else None,
                           camera_probe=_camera_probe(page) if getattr(cfg, "camera_file", "") else None,
                           mic_muted=False if realtime else state.mic_muted)
+                last_activity = -float("inf")  # entró a la llamada: el monitor publica el nuevo estado ya
             elif now > lobby_deadline:
                 waited = int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0
                 state.set(error=f"lobby timeout — host never admitted the bot within {waited}s",
@@ -1498,9 +1626,13 @@ def run_bot() -> int:
             browser.close()
             _teardown_realtime(rt)
             state.set(in_call=False, captioning=False, exited=True)
+            # Cierre: el monitor deja escrita la fase terminal (call_ended / removed / alone / ended),
+            # coherente con inCall ya en False y sin depender de otro escaneo del DOM.
+            _write_activity(state)
             return 0
     except Exception as e:
         state.set(error=f"unhandled: {e}", exited=True)
+        _write_activity(state)  # el monitor también refleja una caída no controlada
         return 1
 
 

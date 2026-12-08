@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_constants import get_hermes_home
-from ._jsonfile import say_queue_lock
+from ._jsonfile import read_json, say_queue_lock
 
 from utils import atomic_json_write
 
@@ -201,6 +201,10 @@ def status() -> dict[str, Any]:
         except Exception:
             pass
 
+    # Monitor default del bot: quiénes están, qué se dijo y en qué fase va. Se publica aparte de
+    # status.json para que el resumen no tenga que reconstruirlo desde el transcript.
+    activity = read_json(Path(active.get("out_dir", "")) / "activity.json")
+
     return {
         "ok": True,
         "alive": alive,
@@ -211,6 +215,7 @@ def status() -> dict[str, Any]:
         "outDir": active.get("out_dir"),
         "sessionId": active.get("session_id"),
         **bot_status,
+        **({"activity": activity} if isinstance(activity, dict) else {}),
     }
 
 

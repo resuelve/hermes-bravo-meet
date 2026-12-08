@@ -88,3 +88,19 @@ def register(ctx) -> None:
         description=("Let the hermes agent join a Google Meet call and scrape live "
                      "captions into a transcript. See: hermes meet setup"))
     ctx.register_hook("on_session_finalize", _on_session_finalize)
+
+    # Skills bundled with the plugin travel with it on install. Each registration is
+    # guarded: a skill that fails to load must never take the Meet tools down.
+    _pkg = Path(__file__).resolve().parent
+    for _name, _md, _desc in (
+        ("google_meet", _pkg / "SKILL.md",
+         "Use when joining a Meet call, transcribing, or speaking."),
+        ("google-meet-ops", _pkg / "skills" / "google-meet-ops" / "SKILL.md",
+         "Use when operating the Meet bot: auth, stuck, voice, avatar."),
+        ("bravo-meet-close", _pkg / "skills" / "bravo-meet-close" / "SKILL.md",
+         "Use when closing a Meet session: resumen + archive."),
+    ):
+        try:
+            ctx.register_skill(name=_name, path=_md, description=_desc)
+        except Exception as exc:  # pragma: no cover — skill failure must not break the tools
+            logger.warning("google_meet: could not register skill '%s' (%s)", _name, exc)

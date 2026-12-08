@@ -115,6 +115,7 @@ Una carpeta por reunión en `$HERMES_HOME/workspace/meetings/<meeting-id>/`:
 | `transcript.txt` | Una línea por frase: `[HH:MM:SS] Nombre (id=xxxxxxxxxx): texto` |
 | `transcript.jsonl` | Lo mismo con detalle: `speaker`, `id`, `avatar`, `participantId`, `self`, `text` |
 | `status.json` | Estado vivo (se sobrescribe) |
+| `activity.json` | Monitor por defecto: `phase`, `participants` (conteo crudo + nombres + `humans`), últimas captions y `summary`; se reescribe cada ~15 s mientras hay reunión y `meet_status` lo devuelve en `activity` |
 | `bot.log`, `say_*.jsonl`, `mic_log.jsonl` | Log, cola de voz y diagnóstico del micrófono |
 
 Sobre el hablante: Meet no publica un id de participante en la fila de subtítulo, así que el

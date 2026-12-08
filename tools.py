@@ -64,6 +64,9 @@ MEET_JOIN_SCHEMA = _schema(
      "guest_name": _str("Display name to use when joining as guest. Defaults to 'Hermes Agent'."),
      "duration": _str("Optional max duration before auto-leave (e.g. '30m', "
                       "'2h', '90s'). Omit to stay until meet_leave is called."),
+     "greeting": _str("Optional text the bot speaks once it is admitted (realtime mode only), "
+                      "so it introduces itself as it joins. Defaults to the profile's "
+                      "HERMES_MEET_GREETING; empty means it joins silently."),
      "headed": {"type": "boolean",
                 "description": "Run Chromium headed instead of headless (debug only). Default false."},
      "node": _str("Name of a registered remote node to run the bot on (useful when the gateway "
@@ -139,7 +142,8 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     common: dict[str, Any] = dict(
         url=url, guest_name=str(args.get("guest_name") or "Hermes Agent"),
         duration=str(args.get("duration")) if args.get("duration") else None,
-        headed=bool(args.get("headed", False)), mode=mode)
+        headed=bool(args.get("headed", False)), mode=mode,
+        greeting=(str(args.get("greeting")).strip() or None) if args.get("greeting") else None)
 
     def _local():
         if not check_meet_requirements():

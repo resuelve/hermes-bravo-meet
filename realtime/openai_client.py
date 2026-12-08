@@ -55,15 +55,16 @@ class RealtimeSession:
             raise RuntimeError("websockets package is required for OpenAI Realtime; "
                                "install with: pip install websockets") from exc
         url = f"{REALTIME_URL}?model={self.model}"
-        headers = [("Authorization", f"Bearer {self.api_key}"), ("OpenAI-Beta", "realtime=v1")]
+        headers = [("Authorization", f"Bearer {self.api_key}")]
         # Newer websockets takes additional_headers=, older extra_headers=.
         try:
             self._ws = connect(url, additional_headers=headers)
         except TypeError:
             self._ws = connect(url, extra_headers=headers)
         self._send_json({"type": "session.update", "session": {
-            "voice": self.voice, "instructions": self.instructions, "modalities": ["audio", "text"],
-            "output_audio_format": "pcm16", "input_audio_format": "pcm16"}})
+            "type": "realtime", "instructions": self.instructions,
+            "audio": {"output": {"voice": self.voice,
+                                 "format": {"type": "audio/pcm", "rate": self.sample_rate}}}}})
 
     def close(self) -> None:
         if self._ws is not None:
@@ -72,14 +73,29 @@ class RealtimeSession:
             self._ws = None
 
     def speak(self, text: str, timeout: float = 30.0) -> dict:
-        """Send ``text`` and append the audio response to ``audio_sink_path`` (opened 'ab' per call
-        so a streaming reader can consume it). Frames other than audio deltas/terminal/error are ignored."""
+        """Read ``text`` out loud verbatim; the audio is appended to ``audio_sink_path`` (opened 'ab'
+        per call so a streaming reader can consume it). Frames other than audio deltas/terminal/error
+        are ignored. The prompt is explicit about reading literally: without it the model *answers*
+        the input (and shortens it under a "be brief" instruction), so ``meet_say`` lost its words."""
+        prompt = ("Lee en voz alta SOLO el texto entre las comillas angulares, tal cual y completo. "
+                  "No agregues nada antes ni después: prohibido decir «entendido», «claro», «aquí va» "
+                  f"o cualquier otra muletilla, y prohibido resumir o parafrasear. Texto: «{text}»")
+        return self._request_audio(prompt, timeout)
+
+    def respond(self, question: str, timeout: float = 45.0) -> dict:
+        """Answer *question* out loud: the model composes the reply under the session instructions
+        (scope, length, language). Used for wake-word turns, where nobody scripts the words."""
+        prompt = (f"{question}\n\n(Responde a esto en voz alta, en una o dos frases. "
+                  f"No leas la pregunta.)")
+        return self._request_audio(prompt, timeout)
+
+    def _request_audio(self, text: str, timeout: float) -> dict:
         if self._ws is None:
             raise RuntimeError("RealtimeSession.connect() must be called first")
         start = time.monotonic()
         self._send_json({"type": "conversation.item.create", "item": {
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
-        self._send_json({"type": "response.create", "response": {"modalities": ["audio"]}})
+        self._send_json({"type": "response.create", "response": {"output_modalities": ["audio"]}})
         bytes_written = 0
         with contextlib.ExitStack() as stack:
             sink_fp = None
@@ -94,7 +110,7 @@ class RealtimeSession:
                 if ftype == "error":
                     raise RuntimeError(f"realtime error: {frame.get('error') or frame}")
                 chunk = _decode_audio(frame.get("delta") or frame.get("audio") or "") if (
-                    ftype == "response.audio.delta" and sink_fp is not None) else b""
+                    ftype == "response.output_audio.delta" and sink_fp is not None) else b""
                 if chunk:
                     sink_fp.write(chunk)
                     sink_fp.flush()
@@ -142,10 +158,19 @@ class RealtimeSpeaker:
     """JSONL queue (``{"id", "text"}`` per line) wrapper around :class:`RealtimeSession`; processed
     lines are appended to ``processed_path`` (if set) and removed from the queue."""
 
-    def __init__(self, session: RealtimeSession, queue_path: Path, processed_path: Optional[Path] = None) -> None:
+    def __init__(self, session: RealtimeSession, queue_path: Path, processed_path: Optional[Path] = None,
+                 can_speak: Optional[Callable[[], bool]] = None,
+                 on_spoken: Optional[Callable[[float, dict], None]] = None) -> None:
         self.session = session
         self.queue_path = Path(queue_path)
         self.processed_path = Path(processed_path) if processed_path else None
+        # Gate checked before every utterance: the caller holds the in-call mic state, and speaking
+        # into a muted microphone is silent from the outside. While it returns False the head entry
+        # stays queued instead of being consumed and lost.
+        self.can_speak = can_speak
+        # Called with the spoken duration (seconds) after each utterance so the caller can ignore the
+        # caption echo of the bot's own voice.
+        self.on_spoken = on_spoken
 
     def _read_queue(self) -> list[dict]:
         """Parse the JSONL queue, skipping blank/malformed lines; entries lacking an ``id`` get one."""
@@ -169,12 +194,16 @@ class RealtimeSpeaker:
         if self.processed_path is None:
             return
         self.processed_path.parent.mkdir(parents=True, exist_ok=True)
-        record = {"id": entry.get("id"), "text": entry.get("text", ""), "result": result}
+        record = {"id": entry.get("id"), "text": entry.get("text") or entry.get("ask", ""),
+                  "result": result}
         with open(self.processed_path, "a", encoding="utf-8") as fp:
             fp.write(json.dumps(record) + "\n")
 
     def run_until_stopped(self, stop_fn: Callable[[], bool], poll_interval: float = 0.5) -> None:
         while not stop_fn():
+            if self.can_speak is not None and not self.can_speak():
+                time.sleep(poll_interval)  # muted: hold the queue until the mic is back on
+                continue
             entries = self._read_queue()
             if not entries:
                 time.sleep(poll_interval)
@@ -182,13 +211,23 @@ class RealtimeSpeaker:
             # One entry per iteration: the queue may grow while we speak.
             head = entries[0]
             text = (head.get("text") or "").strip()
+            question = (head.get("ask") or "").strip()
             result = {"ok": True, "bytes_written": 0, "duration_ms": 0.0}
-            if text:
+            if question:
+                # Wake-word turn: nobody scripted the words, the model answers.
+                try:
+                    result = self.session.respond(question)
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+            elif text:
                 try:
                     result = self.session.speak(text)
                 except Exception as exc:
                     result = {"ok": False, "error": str(exc)}
             self._append_processed(head, result)
+            if self.on_spoken is not None:
+                with contextlib.suppress(Exception):
+                    self.on_spoken(float(result.get("bytes_written", 0)) / 48000.0, head)  # 24 kHz s16le mono
             # Re-read (new entries may have arrived), then drop the head by position or id — under the
             # queue lock, so a meet_say append cannot land between the re-read and the rewrite.
             with say_queue_lock(self.queue_path):

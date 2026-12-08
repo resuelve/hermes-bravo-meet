@@ -10,6 +10,7 @@ Debug: ``HERMES_MEET_URL=... HERMES_MEET_OUT_DIR=./meet-out HERMES_MEET_HEADED=1
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -77,7 +79,15 @@ _STATUS_FIELDS = (
     ("realtime", "realtime", False), ("realtimeReady", "realtime_ready", False),
     ("realtimeDevice", "realtime_device", None), ("audioBytesOut", "audio_bytes_out", 0),
     ("lastAudioOutAt", "last_audio_out_at", None), ("lastBargeInAt", "last_barge_in_at", None),
-    ("leaveReason", "leave_reason", None), ("micState", "mic_state", None))
+    ("greetingSentAt", "greeting_sent_at", None), ("greetingId", "greeting_queue_id", None),
+    ("leaveReason", "leave_reason", None), ("micState", "mic_state", None),
+    ("micMuted", "mic_muted", None), ("lastWakeAt", "last_wake_at", None),
+    ("speakingUntil", "speaking_until", None), ("cameraFile", "camera_file_path", None),
+    ("micButtons", "mic_buttons", None), ("micRepairs", "mic_repairs", None),
+    ("micUnmuteStuck", "mic_unmute_stuck", False), ("participants", "participants", None),
+    ("cameraOn", "camera_on", None), ("cameraState", "camera_state", None),
+    ("cameraDevice", "camera_device", None),
+    ("cameraProbe", "camera_probe", None))
 
 
 class _BotState:
@@ -141,11 +151,13 @@ _CAPTION_OBSERVER_JS = r"""
   function scan(root) {
     // Meet captions render as rows of speaker label + text block. Selectors
     // vary across Meet rewrites; try a few shapes and fall back to raw text.
-    const rows = root.querySelectorAll('div[jsname="dsyhDe"], div.CNusmb, div.TBMuR');
+    // Live DOM (2026-12, es-419): row div.nMcdL > div.adE6rb > div.KcIKyf span.NWpY1d (speaker)
+    // and text in div.ygicle / .VbkSUe. "Tú" is this session's own audio.
+    const rows = root.querySelectorAll('div.nMcdL, div[jsname="dsyhDe"], div.CNusmb, div.TBMuR');
     if (rows.length) {
       rows.forEach((row) => {
-        const spkEl = row.querySelector('div.KcIKyf, div.zs7s8d, span[jsname="YSxPC"]');
-        const txtEl = row.querySelector('div.bh44bd, span[jsname="tgaKEf"], div.iTTPOb');
+        const spkEl = row.querySelector('div.KcIKyf, span.NWpY1d, div.zs7s8d, span[jsname="YSxPC"]');
+        const txtEl = row.querySelector('div.ygicle, .VbkSUe, div.bh44bd, span[jsname="tgaKEf"], div.iTTPOb');
         pushEntry(spkEl ? spkEl.innerText : '', txtEl ? txtEl.innerText : row.innerText);
       });
       return;
@@ -277,10 +289,12 @@ def _visible(locator):
     return _quiet(lambda: locator.first if locator.first.count() and locator.first.is_visible() else None)
 
 
-def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float = 0.05) -> None:
+def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float = 0.05,
+                   state: Optional["_BotState"] = None) -> None:
     """Follow ``speaker.pcm`` as it grows and forward every appended chunk to the pump's stdin.
     The pump itself would hit EOF on the (empty) file at start-up and exit; this thread keeps
-    feeding it until the stop flag is set or the pump dies."""
+    feeding it until the stop flag is set or the pump dies. A pump that dies on its own means
+    nothing reached the virtual mic, so the exit code is surfaced in ``status.error``."""
     try:
         with open(pcm_path, "rb") as f:
             while not stop_flag.get("stop") and proc.poll() is None:
@@ -294,6 +308,9 @@ def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float =
         pass  # pump exited / pipe closed (BrokenPipeError, write on closed stdin): nothing left to stream to
     finally:
         _quiet(proc.stdin.close)
+        rc = _quiet(proc.wait, timeout=2) if hasattr(proc, "wait") else None
+        if state is not None and not stop_flag.get("stop") and rc not in (None, 0):
+            state.set(error=f"audio pump exited (rc={rc}) — speech never reached the virtual mic")
 
 
 def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotState,
@@ -305,8 +322,10 @@ def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotStat
     platform_tag = bridge_info.get("platform")
     target = bridge_info.get("write_target")
     if platform_tag == "linux":
+        # No FILE argument: pacat/paplay reads stdin. A literal "-" is not a file for pacat 17
+        # ("open(): No such file or directory") and the pump would die before the first word.
         cmd = ["paplay", "--raw", "--rate=24000", "--format=s16le", "--channels=1",
-               f"--device={target or 'hermes_meet_sink'}", "-"]
+               f"--device={target or 'hermes_meet_sink'}"]
         missing = "paplay not found — install pulseaudio-utils for realtime on Linux"
     elif platform_tag == "darwin":
         # User must have BlackHole as default input; ffmpeg targets it by audiotoolbox index.
@@ -331,8 +350,49 @@ def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotStat
         state.set(error=f"macOS pcm pump failed to start: {e}")
         return
     rt["pcm_tail_thread"] = threading.Thread(
-        target=_pcm_tail_loop, args=(rt["pcm_pump"], pcm_path, stop_flag), name="meet-pcm-tail", daemon=True)
+        target=_pcm_tail_loop, args=(rt["pcm_pump"], pcm_path, stop_flag, 0.05, state),
+        name="meet-pcm-tail", daemon=True)
     rt["pcm_tail_thread"].start()
+
+
+_ES_DAYS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+_ES_MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+              "septiembre", "octubre", "noviembre", "diciembre")
+
+
+def _spanish_datetime(now) -> str:
+    """'lunes 7 de diciembre de 2026, 19:30' — no locale tables needed."""
+    return (f"{_ES_DAYS[now.weekday()]} {now.day} de {_ES_MONTHS[now.month - 1]} de {now.year}, "
+            f"{now.hour:02d}:{now.minute:02d}")
+
+
+def _instructions_with_now(instructions: str) -> str:
+    """Append the current Mexico City date/time to the session instructions. The voice model has no
+    clock and no tools, so without this it guesses: asked for the date it once answered 'septiembre'
+    on a December day. Nothing else is added — the declared scope stays as configured."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        stamp = _spanish_datetime(datetime.now(ZoneInfo("America/Mexico_City")))
+    except Exception:
+        return instructions
+    return (f"{instructions}\n\nDato de contexto (verificado, úsalo si te preguntan la fecha o la hora): "
+            f"hoy es {stamp}, hora de Ciudad de México.").strip()
+
+
+def _request_speak_permit(rt: dict, state: _BotState, timeout: float = 6.0) -> bool:
+    """Called by the speaker thread BEFORE every utterance: ask the drain loop (the only thread that may
+    touch the page) to check the mic and unmute if needed. Returns True only once that check has passed,
+    so nothing is spoken into a muted microphone. Falls back to the last known state if the loop is busy."""
+    token = int(rt.get("permit_token", 0)) + 1
+    rt["permit_token"] = token
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if rt.get("permit_granted") == token:
+            return True
+        time.sleep(0.1)
+    _log_mic_event(state.out_dir, "permit_timeout", state.mic_muted)
+    return state.mic_muted is not True
 
 
 def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _BotState) -> None:
@@ -346,14 +406,27 @@ def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _
         phase = "connect"
         session = RealtimeSession(
             api_key=cfg.realtime_api_key, model=cfg.realtime_model, voice=cfg.realtime_voice,
-            instructions=cfg.realtime_instructions, audio_sink_path=pcm_path, sample_rate=24000)
+            instructions=_instructions_with_now(cfg.realtime_instructions), audio_sink_path=pcm_path,
+            sample_rate=24000)
         session.connect()
     except Exception as e:
         state.set(error=f"realtime {phase} failed: {e}")
         return
     rt["session"] = session
+    def _note_spoken(dur: float, entry: dict) -> None:
+        """Our own voice comes back as a caption: remember when playback ends and what we said, so the
+        wake-word detector cannot answer the bot's own words."""
+        rt["speaking_until"] = time.time() + dur + 2.0
+        spoken = (entry.get("text") or "").strip()
+        if spoken:
+            rt["last_spoken_text"] = spoken
+        state.set(speaking_until=rt["speaking_until"])
+        _log_mic_event(cfg.out_dir, "spoken", None, {"dur": round(dur, 1), "asked": bool(entry.get("ask"))})
+
     speaker = RealtimeSpeaker(session=session, queue_path=queue_path,
-                              processed_path=cfg.out_dir / "say_processed.jsonl")
+                              processed_path=cfg.out_dir / "say_processed.jsonl",
+                              can_speak=lambda: _request_speak_permit(rt, state),
+                              on_spoken=_note_spoken)
 
     def _speaker_loop():
         try:
@@ -365,6 +438,90 @@ def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _
     rt["speaker_thread"].start()
     _start_pcm_pump(rt, rt["bridge_info"], pcm_path, state, stop_flag)
     state.set(realtime_ready=True)
+
+
+_GREETING_DELAY_S = 2.0  # let the in-call mic switch and audio device settle before the first word
+
+
+def _enqueue_say(out_dir: Path, text: str) -> str:
+    """Append one say request to ``<out_dir>/say_queue.jsonl`` from inside the bot.
+
+    Same entry shape as ``process_manager.enqueue_say`` and the same cross-process lock, so the
+    speaker thread picks it up exactly like an agent-issued ``meet_say``. Returns the queued id."""
+    from ._jsonfile import say_queue_lock
+    qid = uuid.uuid4().hex[:12]
+    queue_path = out_dir / "say_queue.jsonl"
+    with say_queue_lock(queue_path), queue_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"id": qid, "text": text}, ensure_ascii=False) + "\n")
+    return qid
+
+
+def _expand_greeting(template: str, now=None) -> str:
+    """Fill the placeholders of a greeting template so it can be personalised from the env var alone:
+    ``{saludo}`` (buenos días/tardes/noches), ``{dia}``, ``{fecha}``, ``{hora}``. An unknown placeholder
+    is left untouched; there is no built-in default text — an empty variable means "join silently"."""
+    if not template:
+        return ""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        now = now or datetime.now(ZoneInfo("America/Mexico_City"))
+        saludo = ("buenos días" if now.hour < 12 else
+                  "buenas tardes" if now.hour < 19 else "buenas noches")
+        values = {"saludo": saludo, "dia": _ES_DAYS[now.weekday()],
+                  "fecha": f"{now.day} de {_ES_MONTHS[now.month - 1]} de {now.year}",
+                  "hora": f"{now.hour:02d}:{now.minute:02d}"}
+        for key, value in values.items():
+            template = template.replace("{" + key + "}", value)
+    except Exception:
+        pass
+    return template
+
+
+def _send_greeting(out_dir: Path, text: str, state: _BotState) -> None:
+    """Queue the join greeting once, shortly after admission (realtime mode only)."""
+    try:
+        if _GREETING_DELAY_S:
+            time.sleep(_GREETING_DELAY_S)
+        state.set(greeting_queue_id=_enqueue_say(out_dir, _expand_greeting(text)))
+    except Exception as e:
+        state.set(error=f"greeting failed: {e}")
+
+
+_WAKE_SETTLE_S = 1.5    # wait this long without new caption growth before answering a wake word
+_WAKE_COOLDOWN_S = 8.0  # minimum gap between two wake-word answers
+
+
+def _mentions_wake(text: str, wake: str) -> bool:
+    """True when the caption calls the bot by its wake word (word boundary, case-insensitive)."""
+    return bool(wake) and re.search(rf"(?<!\w){re.escape(wake)}(?!\w)", text or "", re.IGNORECASE) is not None
+
+
+def _is_own_echo(speaker: str, bot_guest_name: str) -> bool:
+    """Whether a caption is the bot hearing itself. Meet attributes our own fake-mic audio to the bot's
+    display name (or "You"), while it falls back to "Unknown" for real people — so "Unknown" must NOT
+    be filtered here or the wake word never fires."""
+    s = (speaker or "").strip().lower()
+    return s in {bot_guest_name.strip().lower(), "you", "tú"}
+
+
+def _enqueue_ask(out_dir: Path, question: str) -> str:
+    """Queue a wake-word turn: the model answers ``question`` out loud instead of reading a script."""
+    from ._jsonfile import say_queue_lock
+    qid = uuid.uuid4().hex[:12]
+    queue_path = out_dir / "say_queue.jsonl"
+    with say_queue_lock(queue_path), queue_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"id": qid, "ask": question}, ensure_ascii=False) + "\n")
+    return qid
+
+
+def _send_ask(out_dir: Path, question: str, state: Optional["_BotState"] = None) -> None:
+    """Enqueue a wake-word answer off the drain loop (never raise into it)."""
+    try:
+        _enqueue_ask(out_dir, question)
+    except Exception as e:
+        if state is not None:
+            state.set(error=f"wake answer failed: {e}")
 
 
 def _mac_audio_device_index(device_name: str) -> str:
@@ -418,18 +575,110 @@ def _avatar_camera_default() -> str:
     return str(p) if p.is_file() else ""
 
 
+_AVATAR_GIF_NAME = "avatar.gif"
+_PLUGIN_DIR = Path(__file__).resolve().parent
+# La cámara del bot es el avatar y Meet la ve como una cámara REAL: v4l2loopback alimentado por ffmpeg.
+# `--use-file-for-fake-video-capture` no sirve aquí porque exige `--use-fake-device-for-media-stream`,
+# que también vuelve falso el micrófono y dejaría al bot mudo.
+_VCAM_LABEL = "Hermes Avatar"
+_VCAM_MODULE = "v4l2loopback"
+_VCAM_VF = "fps=20,scale=640:480"  # 640x480@20 es lo que Meet traga sin regatear
+
+
+def _avatar_camera_path() -> Path:
+    """El avatar viaja CON el plugin: `assets/avatar.gif` dentro del paquete, sin variable de entorno
+    ni ruta del home que lo sustituya ni lo apague."""
+    return _PLUGIN_DIR / "assets" / _AVATAR_GIF_NAME
+
+
+def _virtual_camera_device() -> Optional[Path]:
+    """El /dev/videoN que corresponde a nuestra etiqueta de cámara virtual (None si no está cargada)."""
+    for name in sorted(Path("/sys/class/video4linux").glob("*/name")):
+        try:
+            label = name.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if label == _VCAM_LABEL:
+            return Path("/dev") / name.parent.name
+    return None
+
+
+def _module_exclusive_caps() -> Optional[bool]:
+    """v4l2loopback necesita exclusive_caps=1: con 0 el nodo se anuncia también como salida y
+    Chromium no lo lista como cámara (Meet decía «No se encontró una cámara»)."""
+    try:
+        raw = Path("/sys/module/v4l2loopback/parameters/exclusive_caps").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return raw.split(",")[0].strip().upper() == "Y"
+
+
+def _ensure_virtual_camera() -> Path:
+    """Deja lista la cámara virtual: carga v4l2loopback si hace falta, arregla el dueño del nodo y
+    devuelve /dev/videoN. Es un dispositivo real para Chromium, así que el micrófono sigue siendo el
+    de PulseAudio (la voz del bot) y la imagen entra como video."""
+    dev = _virtual_camera_device()
+    if dev is not None and _module_exclusive_caps() is False:
+        for pid in _pids_writing(dev):
+            _quiet(os.kill, pid, signal.SIGTERM)
+        time.sleep(0.5)
+        subprocess.run(["sudo", "-n", "modprobe", "-r", _VCAM_MODULE], check=False, timeout=60)
+        dev = None
+    if dev is None:
+        subprocess.run(["sudo", "-n", "modprobe", _VCAM_MODULE, "exclusive_caps=1",
+                        f"card_label={_VCAM_LABEL}"], check=True, timeout=60)
+        for _ in range(60):
+            dev = _virtual_camera_device()
+            if dev is not None:
+                break
+            time.sleep(0.25)
+    if dev is None:
+        raise RuntimeError("v4l2loopback no creó la cámara virtual (¿módulo no disponible?)")
+    if not os.access(dev, os.R_OK | os.W_OK):  # root:video 660 → el bot necesita ser dueño
+        subprocess.run(["sudo", "-n", "chown", f"{os.getuid()}:{os.getgid()}", str(dev)],
+                       check=False, timeout=20)
+        subprocess.run(["sudo", "-n", "chmod", "660", str(dev)], check=False, timeout=20)
+    if not os.access(dev, os.R_OK | os.W_OK):
+        raise PermissionError(f"sin permiso sobre la cámara virtual {dev}")
+    return dev
+
+
+def _pids_writing(dev: Path) -> list:
+    """PIDs del alimentador ffmpeg de esa cámara (nunca al shell que invoca: el patrón lleva 'ffmpeg')."""
+    try:
+        out = subprocess.run(["pgrep", "-f", f"ffmpeg.*v4l2 {dev}"], capture_output=True, timeout=10)
+        return [int(x) for x in out.stdout.decode().split()]
+    except Exception:
+        return []
+
+
+def _avatar_feeder_running(dev: Path) -> bool:
+    try:
+        out = subprocess.run(["pgrep", "-f", f"v4l2 {dev}"], capture_output=True, timeout=10)
+        return out.returncode == 0
+    except Exception:
+        return False
+
+
+def _start_avatar_feeder(dev: Path) -> None:
+    """Alimenta la cámara virtual con el GIF del avatar en bucle, una sola vez por máquina."""
+    if _avatar_feeder_running(dev):
+        return
+    gif = _avatar_camera_path()
+    if not gif.is_file():
+        raise FileNotFoundError(f"avatar GIF missing from the plugin package: {gif}")
+    subprocess.Popen(["ffmpeg", "-v", "error", "-re", "-stream_loop", "-1", "-i", str(gif),
+                      "-vf", _VCAM_VF, "-pix_fmt", "yuv420p", "-f", "v4l2", str(dev)],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def _config_from_env() -> _BotConfig:
     env = os.environ.get
     out_raw = env("HERMES_MEET_OUT_DIR", "").strip()
-    # Avatar camera: HERMES_MEET_CAMERA_FILE (a path, or "off" to disable); unset falls back to the
-    # conventional y4m above. Served to Chromium as --use-file-for-fake-video-capture.
-    _cam = env("HERMES_MEET_CAMERA_FILE", "").strip()
-    if _cam.lower() in {"off", "none", "no", "0"}:
-        _camera_file = None  # explicitly disabled — never fall back to the conventional file
-    elif _cam:
-        _camera_file = _cam
-    else:
-        _camera_file = _avatar_camera_default() or None
+    # La cámara ES el avatar, siempre y sin excepción: no hay variable que la apague ni camino
+    # alternativo a la cámara real. Si el archivo falta, `_require_avatar_camera` aborta el arranque
+    # con un error explícito en vez de entrar sin cámara.
+    camera_file = str(_avatar_camera_path())
     return _BotConfig(
         url=env("HERMES_MEET_URL", "").strip(),
         out_dir=Path(out_raw) if out_raw else None,
@@ -444,8 +693,10 @@ def _config_from_env() -> _BotConfig:
         realtime_model=env("HERMES_MEET_REALTIME_MODEL", "gpt-realtime"),
         realtime_voice=env("HERMES_MEET_REALTIME_VOICE", "alloy"),
         realtime_instructions=env("HERMES_MEET_REALTIME_INSTRUCTIONS", ""),
+        greeting=env("HERMES_MEET_GREETING", "").strip(),
+        wake_word=env("HERMES_MEET_WAKE_WORD", "hermes").strip().lower(),
         lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")),
-        camera_file=_camera_file)
+        camera_file=camera_file)
 
 
 # "Turn off …" toggles in EN + ES + PT + IT. Meet's UI follows the account language and this bot's account is
@@ -463,11 +714,16 @@ _DEVICE_OFF_SELECTOR = {
     "microphone": ', '.join(f'button[aria-label*="{lb}" i]' for lb in
                             ("Turn off microphone", "Desactivar micrófono", "Desativar microfone",
                              "Disattiva il microfono", "Disattiva microfono"))}
-_MIC_ON_RE = re.compile(r"Turn on microphone|Activar micrófono|Ativar microfone|"
-                        r"Attiva (?:il )?microfono", re.IGNORECASE)
+_MIC_ON_RE = re.compile(r"(?<!\w)(?:Turn on microphone|Activar micrófono|Ativar microfone|"
+                        r"Attiva (?:il )?microfono)", re.IGNORECASE)  # (?<!\w): NOT "Desactivar micrófono"
 _MIC_ON_SELECTOR = ', '.join(f'button[aria-label*="{lb}" i]' for lb in
                             ("Turn on microphone", "Activar micrófono", "Ativar microfone",
                              "Attiva il microfono", "Attiva microfono"))
+_CAMERA_ON_RE = re.compile(r"(?<!\w)(?:Turn on camera|Activar cámara|Ativar câmera|"
+                           r"Attiva (?:la )?fotocamera)", re.IGNORECASE)  # (?<!\w): NOT "Desactivar cámara"
+_CAMERA_ON_SELECTOR = ', '.join(f'button[aria-label*="{lb}" i]' for lb in
+                               ("Turn on camera", "Activar cámara", "Ativar câmera",
+                                "Attiva la fotocamera", "Attiva fotocamera"))
 
 
 def _visible_in(page, selector: str):
@@ -477,6 +733,22 @@ def _visible_in(page, selector: str):
     locator = getattr(page, "locator", None)
     loc = _quiet(locator, selector) if locator is not None else None
     return _visible(loc) if loc is not None else None
+
+
+def _prepare_av(page, *, realtime: bool, keep_camera: bool = False) -> str:
+    """Audio/video setup at join, per mode.
+
+    ``realtime`` must be able to talk, so it NEVER mutes the microphone and unmutes right away —
+    entering muted is the one failure nobody notices from the outside. ``transcribe`` silences both
+    devices so Chromium's fake capture never leaks a test pattern or tone into the call."""
+    av = _mute_local_av(page, keep_mic=realtime, keep_camera=keep_camera)
+    if keep_camera:  # el avatar debe quedar ENCENDIDO, no solo no apagado
+        _ensure_camera_on(page)
+    if realtime:
+        mic = _ensure_mic_on(page)
+        if mic != "unknown":
+            av = mic
+    return av
 
 
 def _mute_local_av(page, *, keep_mic: bool, keep_camera: bool = False) -> str:
@@ -623,12 +895,21 @@ def _label_btn(page, selector: str, pattern: re.Pattern):
     exact aria-label in the DOM to click through a precise attribute selector (a trusted click)."""
     btn = _visible_in(page, selector)
     if btn is not None:
-        return btn
-    btn = _visible(page.get_by_role("button", name=pattern))
+        # The CSS passes only filter on a substring, so "Desactivar micrófono" also matched the
+        # "Activar micrófono" selector — and clicking it muted the bot. The regex has the final say.
+        getter = getattr(btn, "get_attribute", None)  # page doubles in tests need not implement it
+        label = ((_quiet(getter, "aria-label") or "") if getter is not None else "").strip()
+        if not label or pattern.search(label):
+            return btn
+    try:
+        btn = _visible(page.get_by_role("button", name=pattern))
+    except Exception:  # un doble de página sin árbol de accesibilidad
+        btn = None
     if btn is not None:
         return btn
-    labels = _quiet(page.evaluate, _BUTTON_LABELS_JS,
-                    [pattern.pattern, "i" if pattern.flags & re.IGNORECASE else ""])
+    evaluator = getattr(page, "evaluate", None)  # dobles de página en pruebas no lo implementan
+    labels = _quiet(evaluator, _BUTTON_LABELS_JS,
+                    [pattern.pattern, "i" if pattern.flags & re.IGNORECASE else ""]) if evaluator else None
     for label in (labels if isinstance(labels, list) else []):
         loc = _quiet(page.locator, 'button[aria-label="%s"]' % str(label).replace('"', '\\"'))
         btn = _visible(loc) if loc is not None else None
@@ -671,7 +952,7 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         for label, is_ask in _JOIN_LABELS:
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
-                _mute_local_av(page, keep_mic=keep_mic, keep_camera=bool(getattr(cfg, "camera_file", "")))
+                _prepare_av(page, realtime=keep_mic, keep_camera=bool(getattr(cfg, "camera_file", "")))
             if btn is not None and _press(page, btn, timeout=2_500):
                 if is_ask:
                     state.set(lobby_waiting=True)
@@ -705,6 +986,168 @@ def _ensure_mic_on(page) -> str:
     return "unknown"
 
 
+def _ensure_camera_on(page) -> str:
+    """La cámara del bot ES el avatar y tiene que estar ENCENDIDA: Meet arranca con la cámara apagada,
+    así que solo evitar apagarla dejaba al bot sin imagen en la llamada. Clic únicamente mientras el
+    botón ofrezca «Activar cámara»/«Turn on camera» (el `(?<!\\\\w)` impide casar «Desactivar cámara»).
+    Devuelve ``on_clicked`` / ``on`` / ``unknown``."""
+    off = _label_btn(page, _CAMERA_ON_SELECTOR, _CAMERA_ON_RE)
+    if off is not None and _press(page, off, timeout=3_000):
+        return "on_clicked"
+    if _label_btn(page, _DEVICE_OFF_SELECTOR["camera"], _DEVICE_OFF_RE["camera"]) is not None:
+        return "on"
+    return "unknown"
+
+
+def _read_camera_on(page) -> Optional[bool]:
+    """True si el toggle ofrece «Desactivar cámara» (o sea, la cámara está transmitiendo)."""
+    if _label_btn(page, _CAMERA_ON_SELECTOR, _CAMERA_ON_RE) is not None:
+        return False
+    if _label_btn(page, _DEVICE_OFF_SELECTOR["camera"], _DEVICE_OFF_RE["camera"]) is not None:
+        return True
+    return None
+
+
+_CAMERA_PROBE_JS = r"""
+(() => {
+  // El bot tiene su propio tile: se busca el video del tile propio (data-self-name) para no
+  // confundirlo con la cámara de la otra persona, que es la que se veía antes.
+  const vids = [...document.querySelectorAll('video')].map(v => {
+    const tile = v.closest('[data-participant-id]');
+    return {w: v.videoWidth, h: v.videoHeight, readyState: v.readyState, paused: v.paused,
+            self: tile ? tile.getAttribute('data-self-name') === 'true' : null,
+            tile: tile ? tile.getAttribute('data-participant-id') : null};
+  });
+  const mine = vids.find(v => v.self === true);
+  return mine || (vids.length ? vids[0] : null);
+})()
+"""
+
+
+def _camera_probe(page):
+    """¿Llegan cuadros de verdad? videoWidth > 0 significa que el decodificador tiene imagen."""
+    return _quiet(page.evaluate, _CAMERA_PROBE_JS)
+
+
+_VIDEO_STATS_JS = r"""
+(() => {
+  const vs = [...document.querySelectorAll('video')];
+  return {videos: vs.length, live: vs.filter(v => v.videoWidth > 0 && !v.paused).length};
+})()
+"""
+
+
+def _reacquire_camera(page) -> str:
+    """Apaga y vuelve a encender la cámara: si el alimentador murió, Meet cerró la pista aunque el
+    toggle siga ofreciendo «Desactivar cámara», y solo un ciclo apagar/encender la vuelve a enganchar."""
+    off = _label_btn(page, _DEVICE_OFF_SELECTOR["camera"], _DEVICE_OFF_RE["camera"])
+    if off is None or not _press(page, off, timeout=2_000):
+        return "reacquire_failed"
+    time.sleep(0.8)
+    return _ensure_camera_on(page)
+
+
+def _log_mic_event(out_dir: Path, event: str, muted, extra: Optional[dict] = None) -> None:
+    """Append one line per mic observation/repair so a voice cut can be traced to the mute state."""
+    try:
+        rec = {"t": round(time.time(), 3), "event": event, "muted": muted}
+        if extra:
+            rec.update(extra)
+        with (out_dir / "mic_log.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+_DOM_DEBUG_JS = r"""
+(() => {
+  const out = {participants: [], captionRows: [], captionText: null, captionRegionFound: false};
+  // Participant tiles carry data-participant-id (Meet) — names live inside, often as aria-label.
+  const tiles = [...document.querySelectorAll('[data-participant-id]')].slice(0, 25);
+  out.participants = tiles.map(t => ({
+    id: t.getAttribute('data-participant-id'),
+    aria: t.getAttribute('aria-label'),
+    self: t.getAttribute('data-self-name'),
+    hasVideo: !!t.querySelector('video'),
+    video: (() => { const v = t.querySelector('video');
+                    return v ? {w: v.videoWidth, h: v.videoHeight, rs: v.readyState} : null; })(),
+    text: (t.innerText || '').replace(/\s+/g, ' ').slice(0, 140),
+  }));
+  const region = document.querySelector(
+    '[role="region"][aria-label*="aption" i], [role="region"][aria-label*="ubtítulo" i], ' +
+    '[role="region"][aria-label*="egenda" i], [role="region"][aria-label*="ottotitoli" i], ' +
+    'div[jsname="YSxPC"]');
+  if (region) {
+    out.captionRegionFound = true;
+    out.captionRegionTag = region.tagName + '.' + (region.className || '') +
+                          ' aria=' + (region.getAttribute('aria-label') || '');
+    out.captionText = (region.innerText || '').slice(0, 800);
+    const rows = [...region.querySelectorAll('div')]
+      .filter(d => d.children.length && (d.innerText || '').trim().length < 300)
+      .slice(0, 6);
+    out.captionRows = rows.map(r => ({ cls: r.className || '', html: r.outerHTML.slice(0, 1200) }));
+  }
+  return out;
+})()
+"""
+
+
+_PARTICIPANTS_JS = r"""
+(() => {
+  const names = [...document.querySelectorAll('[data-participant-id]')].map(t => {
+    const aria = (t.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.split(',')[0].trim();          // "Álvaro Lizama, silenciado" → nombre
+    const first = (t.innerText || '').split('\n').map(s => s.trim()).filter(Boolean)[0] || '';
+    return first;
+  }).filter(Boolean);
+  return [...new Set(names)];
+})()
+"""
+
+
+def _participant_names(page) -> list:
+    """Display names of the people tiles in the call (Meet: one tile per participant)."""
+    return _quiet(page.evaluate, _PARTICIPANTS_JS) or []
+
+
+def _dump_dom_debug(page, out_dir: Path) -> None:
+    """Write what the page really renders (participant tiles + caption rows) to ``dom_debug.json``.
+    Triggered by ``<out_dir>/dump.request`` so the live bot can be inspected without a restart and
+    without guessing Meet's class names."""
+    data = _quiet(page.evaluate, _DOM_DEBUG_JS) or {}
+    try:
+        (out_dir / "dom_debug.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=1)[:400000], encoding="utf-8")
+    except Exception as e:
+        _log_mic_event(out_dir, "dump_failed", None, {"error": str(e)})
+
+
+def _mic_button_labels(page) -> list:
+    """Every aria-label on the page that mentions the microphone, with its visibility — diagnostics for
+    "the bot says it is muted and clicking does not help" (hidden panels also carry such buttons)."""
+    return _quiet(page.evaluate, """(() => {
+        return [...document.querySelectorAll('button[aria-label]')]
+            .filter(el => /micr[oó]fono|microphone/i.test(el.getAttribute('aria-label')))
+            .map(el => {
+                const r = el.getBoundingClientRect();
+                const vis = !!(r.width && r.height) && getComputedStyle(el).visibility !== 'hidden'
+                            && el.closest('[aria-hidden="true"]') === null;
+                return { label: el.getAttribute('aria-label'), visible: vis, ariaPressed: el.getAttribute('aria-pressed') };
+            });
+    })()""") or []
+
+
+def _read_mic_muted(page) -> Optional[bool]:
+    """Whether Meet itself has the bot muted, read from the live toggle: the toolbar shows
+    "Turn on microphone" while muted and "Turn off microphone" while live. ``None`` when neither
+    button is visible (chrome hidden) — callers keep the previous value instead of guessing."""
+    if _label_btn(page, _MIC_ON_SELECTOR, _MIC_ON_RE) is not None:
+        return True
+    if _label_btn(page, _DEVICE_OFF_SELECTOR["microphone"], _DEVICE_OFF_RE["microphone"]) is not None:
+        return False
+    return None
+
+
 def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: dict) -> None:
     """Admission + caption drain loop until SIGTERM, duration expiry, lobby timeout/denial, the call
     ending (removed, ended, or everyone else gone for ``_ALONE_GRACE_S``) or page loss.
@@ -714,20 +1157,48 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     that joins an empty call early waits for the others."""
     deadline = (time.time() + cfg.duration_s) if cfg.duration_s else None
     lobby_deadline = time.time() + cfg.lobby_timeout
-    last_admission_check = last_captions_check = last_presence_check = 0.0
+    last_admission_check = last_captions_check = last_presence_check = last_mic_check = 0.0
     others_seen, alone_since = False, None
     realtime = bool(rt.get("enabled"))
+    wake = (getattr(cfg, "wake_word", "") or "").strip()
+    pending_wake, last_wake_answer = None, 0.0
     while not stop_flag["stop"]:
         now = time.time()
         if deadline and now > deadline:
             state.set(leave_reason="duration_expired")
             return
+        if (state.out_dir / "dump.request").exists():
+            _quiet((state.out_dir / "dump.request").unlink)
+            _dump_dom_debug(page, state.out_dir)
+        if (state.out_dir / "screenshot.request").exists():  # evidencia visual sin abrir el navegador
+            _quiet((state.out_dir / "screenshot.request").unlink)
+            _quiet(lambda: page.screenshot(path=str(state.out_dir / "screenshot.png")))
         if state.in_call and (now - last_presence_check) > 3.0:
             last_presence_check = now
             out = _out_of_call(page)
             if out is not None:
                 state.set(leave_reason=out)
                 return
+            names = _participant_names(page)
+            if names:
+                state.set(participants=names)
+            # el avatar es la cámara: si Meet la apaga, se vuelve a encender (solo con avatar configurado;
+            # en modo transcribe la cámara va apagada a propósito)
+            if getattr(cfg, "camera_file", ""):
+                dev = Path(state.camera_device) if state.camera_device else None
+                if dev is not None and not _avatar_feeder_running(dev):  # si ffmpeg muere, se relanza
+                    _quiet(_start_avatar_feeder, dev)
+                cam = _read_camera_on(page)
+                if cam is False:
+                    state.set(camera_state=_ensure_camera_on(page))
+                    cam = _read_camera_on(page)
+                elif cam and _quiet(page.evaluate, _VIDEO_STATS_JS):
+                    stats = _quiet(page.evaluate, _VIDEO_STATS_JS) or {}
+                    if stats.get("live", 0) == 0:  # nadie tiene imagen: la pista del avatar murió
+                        _quiet(_start_avatar_feeder, dev)
+                        state.set(camera_state=_reacquire_camera(page))
+                        cam = _read_camera_on(page)
+                state.set(camera_on=cam, camera_probe=_camera_probe(page))
             if _visible(page.get_by_text(_ALONE_TEXT_RE)) is None:
                 others_seen, alone_since = True, None
             elif others_seen:
@@ -735,12 +1206,59 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 if now - alone_since >= _ALONE_GRACE_S:
                     state.set(leave_reason="alone")
                     return
+        # Mic guard, every tick (not only with presence): the speaker asks for a permit before each
+        # utterance, and a muted mic swallows the audio silently — so the state is read and repaired
+        # right before speaking, and mirrored in status as ``micMuted``.
+        if state.in_call and realtime and (rt.get("permit_granted", 0) != rt.get("permit_token", 0)
+                                           or (now - last_mic_check) > 1.5):
+            last_mic_check = now
+            pending_permit = rt.get("permit_granted", 0) != rt.get("permit_token", 0)
+            mic_muted = _read_mic_muted(page)
+            if mic_muted is True:
+                _log_mic_event(cfg.out_dir, "muted_before_speak", True)
+                repair = _ensure_mic_on(page)
+                mic_muted = _read_mic_muted(page)
+                if repair != "unknown":
+                    state.set(mic_state=repair)
+                _log_mic_event(cfg.out_dir, "repaired", mic_muted, {"action": repair})
+            if mic_muted is not None:
+                if mic_muted != state.mic_muted:
+                    _log_mic_event(cfg.out_dir, "observed", mic_muted)
+                state.set(mic_muted=mic_muted)
+            if mic_muted is True:
+                tries = int(rt.get("unmute_tries", 0)) + 1
+                rt["unmute_tries"] = tries
+                state.set(mic_buttons=_mic_button_labels(page), mic_repairs=tries)
+                if tries >= 3:
+                    # Clicking "Activar micrófono" does not change the read-back (host mute, or a hidden
+                    # duplicate button): stop blocking the voice on a state we cannot trust.
+                    _log_mic_event(cfg.out_dir, "unmute_stuck", True, {"tries": tries})
+                    state.set(mic_unmute_stuck=True)
+            else:
+                rt["unmute_tries"] = 0
+                if state.mic_unmute_stuck:
+                    state.set(mic_unmute_stuck=False)
+            # Grant only when the mic is confirmed open, unreadable, or stuck after retries (nothing
+            # better can be done, and the speaker must not stall forever).
+            if pending_permit and (mic_muted is not True or state.mic_unmute_stuck):
+                rt["permit_granted"] = rt.get("permit_token", 0)
+            # Presentación: only once the mic is confirmed open — never introduce itself muted.
+            greeting = (getattr(cfg, "greeting", "") or "").strip()
+            if (greeting and not state.greeting_sent_at and rt.get("session") is not None
+                    and (state.mic_muted is False or state.mic_unmute_stuck)):
+                state.set(greeting_sent_at=now)  # set before the thread: one greeting per join
+                threading.Thread(target=_send_greeting, args=(cfg.out_dir, greeting, state),
+                                 name="meet-greeting", daemon=True).start()
         if not state.in_call and (now - last_admission_check) > 3.0:
             last_admission_check = now
             if not _in_lobby(page) and _probe(page, _ADMISSION_PROBE_JS):
-                mic_state = _mute_local_av(page, keep_mic=realtime, keep_camera=bool(getattr(cfg, "camera_file", "")))  # again in the call: pre-join may have missed
+                mic_state = _prepare_av(page, realtime=realtime, keep_camera=bool(getattr(cfg, "camera_file", "")))  # again in the call: pre-join may have missed
                 state.set(in_call=True, lobby_waiting=False, joined_at=now,
-                          mic_state=_ensure_mic_on(page) if realtime else mic_state)
+                          mic_state=_ensure_mic_on(page) if realtime else mic_state,
+                          camera_state=_ensure_camera_on(page) if getattr(cfg, "camera_file", "") else None,
+                          camera_on=_read_camera_on(page) if getattr(cfg, "camera_file", "") else None,
+                          camera_probe=_camera_probe(page) if getattr(cfg, "camera_file", "") else None,
+                          mic_muted=False if realtime else state.mic_muted)
             elif now > lobby_deadline:
                 waited = int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0
                 state.set(error=f"lobby timeout — host never admitted the bot within {waited}s",
@@ -758,7 +1276,16 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             queued = page.evaluate("window.__hermesMeetDrain && window.__hermesMeetDrain()")
             for entry in (e for e in (queued if isinstance(queued, list) else ()) if isinstance(e, dict)):
                 speaker = str(entry.get("speaker", ""))
-                state.record_caption(speaker=speaker, text=str(entry.get("text", "")))
+                text = str(entry.get("text", ""))
+                state.record_caption(speaker=speaker, text=text)
+                # Wake word: a human called the bot by name — it must always answer. Captions grow as
+                # the person speaks, so the pending text keeps updating and is answered once it settles.
+                # Meet attributes our own fake-mic audio to our display name (or "You"); everything else,
+                # "Unknown" included, is somebody in the room. The echo window covers our own playback.
+                if (realtime and wake and _mentions_wake(text, wake)
+                        and not _is_own_echo(speaker, cfg.guest_name)
+                        and now >= (state.speaking_until or 0.0)):
+                    pending_wake = {"text": text, "at": now}
                 # Barge-in: a real human spoke while we may be generating audio.
                 if (rt["session"] is not None and _looks_like_human_speaker(speaker, cfg.guest_name)
                         and _quiet(rt["session"].cancel_response)):
@@ -767,6 +1294,13 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             if page.is_closed():  # Meet reloaded or we got booted — exit rather than spin
                 state.set(leave_reason="page_closed")
                 return
+        pw = pending_wake
+        if (pw is not None and realtime and now - pw["at"] >= _WAKE_SETTLE_S
+                and now - last_wake_answer >= _WAKE_COOLDOWN_S):
+            question, pending_wake = pw["text"], None
+            last_wake_answer = now
+            state.set(last_wake_at=now)
+            threading.Thread(target=_send_ask, args=(cfg.out_dir, question), daemon=True).start()
         if rt["session"] is not None:
             state.set(audio_bytes_out=rt["session"].audio_bytes_out,
                       last_audio_out_at=rt["session"].last_audio_out_at)
@@ -790,13 +1324,15 @@ def run_bot() -> int:
         sys.stderr.write("google_meet bot: HERMES_MEET_OUT_DIR is required\n")
         return 2
     state = _BotState(out_dir=cfg.out_dir, meeting_id=_meeting_id_from_url(cfg.url), url=cfg.url)
+    state.set(camera_file_path=(getattr(cfg, "camera_file", "") or None))  # the GIF avatar, when configured
     # SIGTERM sets a flag (not an exception) so the Playwright teardown below still runs
     # and ``meet_leave`` gets a finalized transcript.
     stop_flag = {"stop": False}
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda _sig, _frame: stop_flag.__setitem__("stop", True))
     # Realtime resources in one dict so teardown works however we exit.
-    rt = dict(enabled=cfg.realtime, bridge=None, bridge_info=None, session=None, speaker_thread=None)
+    rt = dict(enabled=cfg.realtime, bridge=None, bridge_info=None, session=None, speaker_thread=None,
+              speaking_until=0.0, last_spoken_text="", permit_token=0, permit_granted=0)
     if rt["enabled"]:
         _setup_realtime(rt, cfg.realtime_api_key, state)
     try:
@@ -809,16 +1345,19 @@ def run_bot() -> int:
             rt["bridge"].teardown()
         return 3
     chrome_args = ["--use-fake-ui-for-media-stream", "--disable-blink-features=AutomationControlled"]
-    if not rt["enabled"]:
-        chrome_args.insert(1, "--use-fake-device-for-media-stream")  # silent fake mic
-    elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
+    if rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
         # Playwright's launch() takes no env: set PULSE_SOURCE on ourselves so Chrome inherits it.
         os.environ["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
-    if getattr(cfg, "camera_file", ""):
-        if Path(cfg.camera_file).is_file():
-            chrome_args.append("--use-file-for-fake-video-capture=" + cfg.camera_file)  # avatar camera
-        else:
-            sys.stderr.write("google_meet bot: camera file not found: " + repr(cfg.camera_file) + "\n")
+    try:  # la cámara del bot es el avatar, servida como cámara real del sistema
+        vcam = _ensure_virtual_camera()
+        _start_avatar_feeder(vcam)
+        state.set(camera_device=str(vcam))
+    except Exception as e:
+        state.set(error=f"avatar camera unavailable: {e}", exited=True)
+        sys.stderr.write("google_meet bot: avatar camera unavailable: " + str(e) + "\n")
+        if rt["bridge"]:
+            rt["bridge"].teardown()
+        return 4
     context_args = dict(_CONTEXT_ARGS)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state

@@ -31,6 +31,13 @@ def _isolate_home(tmp_path, monkeypatch):
     hermes_home = tmp_path / ".hermes"
     hermes_home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    # El avatar viaja CON el plugin (assets/ dentro del paquete), así que las pruebas apuntan el
+    # paquete a un directorio temporal que ya trae su cámara.
+    from google_meet_plugin import meet_bot
+    plugin_dir = tmp_path / "plugin"
+    (plugin_dir / "assets").mkdir(parents=True)
+    (plugin_dir / "assets" / "avatar.y4m").write_bytes(b"YUV4MPEG2 W2 H2 F20:1 Ip A1:1 C420jpeg\n")
+    monkeypatch.setattr(meet_bot, "_PLUGIN_DIR", plugin_dir)
     yield hermes_home
 
 
@@ -722,7 +729,10 @@ def test_pcm_pump_receives_audio_appended_after_start(tmp_path, monkeypatch):
     real_popen = subprocess.Popen
 
     def cat_popen(cmd, **kw):  # `cat` stands in for paplay: same stdin / file-EOF semantics
-        assert cmd[0] == "paplay" and cmd[-1] == "-"
+        # pacat 17 rejects "-" as a filename ("open(): No such file or directory"): the pump must
+        # feed stdin and pass no file argument at all.
+        assert cmd[0] == "paplay" and "-" not in cmd
+        assert any(a.startswith("--device=") for a in cmd)
         kw["stdout"] = open(sink, "wb")
         return real_popen(["cat"], **kw)
 
@@ -897,28 +907,210 @@ def test_brief_drop_out_and_early_join_do_not_end_the_meeting(tmp_path):
 # Avatar camera (HERMES_MEET_CAMERA_FILE / conventional avatar.y4m)
 # ---------------------------------------------------------------------------
 
-def test_avatar_camera_config_resolution(tmp_path, monkeypatch):
-    """HERMES_MEET_CAMERA_FILE overrides; "off" disables; unset falls back to the conventional
-    $HERMES_HOME/workspace/meetings/avatar.y4m when it exists (the _isolate_home fixture points
-    HERMES_HOME at tmp_path/.hermes)."""
+def test_avatar_camera_config_resolution(_isolate_home, tmp_path, monkeypatch):
+    """El avatar ES la cámara, viaja dentro del paquete y ninguna variable la cambia ni la apaga."""
     from google_meet_plugin import meet_bot
 
-    monkeypatch.delenv("HERMES_MEET_CAMERA_FILE", raising=False)
-    meetings = tmp_path / ".hermes" / "workspace" / "meetings"
-    meetings.mkdir(parents=True, exist_ok=True)
-    av = meetings / "avatar.y4m"
-
-    # no avatar file -> None (Chromium keeps its green test pattern)
-    assert meet_bot._config_from_env().camera_file is None
-    # avatar file present -> picked up automatically
-    av.write_bytes(b"Y4M")
+    av = tmp_path / "plugin" / "assets" / "avatar.gif"
+    assert meet_bot._avatar_camera_path() == av
     assert meet_bot._config_from_env().camera_file == str(av)
-    # an explicit path wins over the conventional one
+    # ni un path explícito ni un "off" la sustituyen: no hay excepción
     monkeypatch.setenv("HERMES_MEET_CAMERA_FILE", "/opt/custom.y4m")
-    assert meet_bot._config_from_env().camera_file == "/opt/custom.y4m"
-    # "off" disables even when the conventional file exists
+    assert meet_bot._config_from_env().camera_file == str(av)
     monkeypatch.setenv("HERMES_MEET_CAMERA_FILE", "off")
-    assert meet_bot._config_from_env().camera_file is None
+    assert meet_bot._config_from_env().camera_file == str(av)
+
+
+def test_avatar_camera_is_a_real_virtual_camera_fed_from_the_shipped_gif(_isolate_home, tmp_path,
+                                                                       monkeypatch):
+    """El avatar entra como cámara REAL del sistema: v4l2loopback alimentado con el GIF del paquete.
+    No se usa --use-file-for-fake-video-capture porque ese flag también vuelve falso el micrófono."""
+    from google_meet_plugin import meet_bot
+
+    gif = tmp_path / "plugin" / "assets" / "avatar.gif"
+    gif.write_bytes(b"GIF89a")
+    dev = tmp_path / "video10"
+
+    started = []
+    monkeypatch.setattr(meet_bot, "_virtual_camera_device", lambda: None)
+    monkeypatch.setattr(meet_bot.subprocess, "run",
+                        lambda cmd, **kw: (_ for _ in ()).throw(AssertionError(cmd)))
+    # modprobe + chown sí deben correr; el resto se simula
+    monkeypatch.setattr(meet_bot, "_avatar_feeder_running", lambda _d: False)
+
+    def _run(cmd, **kw):
+        started.append(list(cmd))
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(meet_bot.subprocess, "run", _run)
+
+    def _popen(cmd, **kw):
+        started.append(list(cmd))
+        return type("P", (), {"pid": 1})()
+
+    monkeypatch.setattr(meet_bot.subprocess, "Popen", _popen)
+    monkeypatch.setattr(meet_bot, "time", type("T", (), {"sleep": staticmethod(lambda _s: None)})())
+    monkeypatch.setattr(meet_bot.os, "access", lambda *_a: True)
+
+    monkeypatch.setattr(meet_bot, "_virtual_camera_device", lambda: dev)
+    assert meet_bot._ensure_virtual_camera() == dev
+    meet_bot._start_avatar_feeder(dev)
+    ffmpeg_cmd = started[-1]
+    assert str(gif) in ffmpeg_cmd and str(dev) == ffmpeg_cmd[-1] and "v4l2" in ffmpeg_cmd
+
+
+def test_ensure_camera_on_clicks_activate_and_never_the_deactivate_toggle(monkeypatch):
+    """La cámara del avatar se ENCIENDE: solo se pulsa «Activar cámara», nunca «Desactivar cámara»."""
+    import types
+
+    from google_meet_plugin import meet_bot
+
+    class _Btn:
+        def __init__(self, label):
+            self.label = label
+            self.clicks = 0
+
+        def get_attribute(self, name):
+            return self.label if name == "aria-label" else None
+
+        def click(self, **_kw):
+            self.clicks += 1
+
+    class _Page:
+        def __init__(self, label):
+            self.btn = _Btn(label)
+
+    # Meet empieza con la cámara apagada: el toggle ofrece «Activar cámara» y se pulsa
+    page = _Page("Activar cámara")
+    monkeypatch.setattr(meet_bot, "_visible_in", lambda p, s: p.btn)
+    assert meet_bot._read_camera_on(page) is False
+    assert meet_bot._ensure_camera_on(page) == "on_clicked"
+    assert page.btn.clicks == 1
+
+    # con la cámara ya encendida el toggle dice «Desactivar cámara»: no se pulsa nada
+    page2 = _Page("Desactivar cámara")
+    monkeypatch.setattr(meet_bot, "_visible_in", lambda p, s: p.btn)
+    assert meet_bot._read_camera_on(page2) is True
+    assert meet_bot._ensure_camera_on(page2) == "on"
+    assert page2.btn.clicks == 0
+
+
+def test_wake_word_detection_and_queue(tmp_path, monkeypatch):
+    """Answering when called by name: word-boundary detection (not 'hermetic') and the ``ask``
+    queue entry the speaker turns into a spoken answer."""
+    from google_meet_plugin import meet_bot
+
+    assert meet_bot._mentions_wake("Oye Hermes, ¿me escuchas?", "hermes")
+    assert meet_bot._mentions_wake("HERMES contesta", "hermes")
+    assert meet_bot._mentions_wake("hermes,", "hermes")
+    assert not meet_bot._mentions_wake("un hermético sistema", "hermes")
+    assert not meet_bot._mentions_wake("", "hermes")
+    assert not meet_bot._mentions_wake("Hermes", "")
+
+    monkeypatch.setenv("HERMES_MEET_WAKE_WORD", "Hermes")
+    assert meet_bot._config_from_env().wake_word == "hermes"
+
+    qid = meet_bot._enqueue_ask(tmp_path, "Oye Hermes, ¿me escuchas?")
+    entry = json.loads((tmp_path / "say_queue.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert entry["id"] == qid and "text" not in entry
+    assert entry["ask"] == "Oye Hermes, ¿me escuchas?"
+
+
+def test_greeting_template_expands_time_placeholders():
+    """The greeting is not hardcoded: it comes from the env var and may carry time placeholders."""
+    from datetime import datetime
+
+    from google_meet_plugin import meet_bot
+
+    morning = datetime(2026, 12, 7, 8, 15)
+    evening = datetime(2026, 12, 7, 19, 45)
+    assert meet_bot._expand_greeting("{saludo}. Soy el bot.", morning).startswith("buenos días")
+    assert meet_bot._expand_greeting("{saludo}. Soy el bot.", evening).startswith("buenas noches")
+    assert meet_bot._expand_greeting("{dia} {fecha} {hora}", evening) == "lunes 7 de diciembre de 2026 19:45"
+    assert meet_bot._expand_greeting("") == ""
+    assert meet_bot._expand_greeting("{desconocido}") == "{desconocido}"
+
+
+def test_join_greeting_is_config_and_queued_once(tmp_path, monkeypatch):
+    """HERMES_MEET_GREETING feeds cfg.greeting, and the greeting goes through the same
+    say_queue the speaker consumes (so it is spoken, not written to a side channel)."""
+    from google_meet_plugin import meet_bot
+
+    monkeypatch.setenv("HERMES_MEET_GREETING", "  Hola, soy el bot.  ")
+    assert meet_bot._config_from_env().greeting == "Hola, soy el bot."
+    monkeypatch.setenv("HERMES_MEET_GREETING", "")
+    assert meet_bot._config_from_env().greeting == ""
+
+    state = meet_bot._BotState(out_dir=tmp_path, meeting_id="abc-defg-hij",
+                               url="https://meet.google.com/abc-defg-hij")
+    monkeypatch.setattr(meet_bot, "_GREETING_DELAY_S", 0)
+    meet_bot._send_greeting(tmp_path, "Hola, soy el bot.", state)
+
+    lines = (tmp_path / "say_queue.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert entry["text"] == "Hola, soy el bot."
+    assert state.greeting_queue_id == entry["id"]
+    assert json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))["greetingId"] == entry["id"]
+
+
+def test_mic_patterns_do_not_confuse_activar_with_desactivar():
+    """Root cause of the bot muting itself: 'Desactivar micrófono' contains 'activar micrófono'."""
+    from google_meet_plugin import meet_bot
+
+    assert meet_bot._MIC_ON_RE.search("Activar micrófono")
+    assert meet_bot._MIC_ON_RE.search("Turn on microphone")
+    assert meet_bot._MIC_ON_RE.search("Desactivar micrófono") is None
+    assert meet_bot._MIC_ON_RE.search("Turn off microphone") is None
+    assert meet_bot._DEVICE_OFF_RE["microphone"].search("Desactivar micrófono")
+    assert meet_bot._DEVICE_OFF_RE["camera"].search("Desactivar cámara")
+
+
+def test_speak_permit_is_granted_by_the_drain_loop_before_speaking(tmp_path):
+    """The speaker may not start an utterance until the mic check has passed (unmute first, then talk)."""
+    from google_meet_plugin import meet_bot
+
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    rt = {"permit_token": 0, "permit_granted": 0}
+    # The drain loop already granted the next token: the speaker proceeds immediately.
+    rt["permit_granted"] = 1
+    assert meet_bot._request_speak_permit(rt, state, timeout=0.5) is True
+    # No grant and no answer: it falls back to the last known state instead of stalling forever.
+    rt["permit_granted"] = 0
+    state.set(mic_muted=False)
+    assert meet_bot._request_speak_permit(rt, state, timeout=0.2) is True
+
+
+def test_prepare_av_realtime_always_unmutes_and_never_mutes(monkeypatch):
+    """Realtime must be able to talk: joining never mutes the mic and it is unmuted right away."""
+    from google_meet_plugin import meet_bot
+
+    calls = []
+    monkeypatch.setattr(meet_bot, "_mute_local_av",
+                        lambda page, **kw: calls.append(("mute_local_av", kw)) or "live")
+    monkeypatch.setattr(meet_bot, "_ensure_mic_on",
+                        lambda page: calls.append(("ensure_mic_on", {})) or "unmuted_clicked")
+
+    assert meet_bot._prepare_av(object(), realtime=True) == "unmuted_clicked"
+    assert calls[0] == ("mute_local_av", {"keep_mic": True, "keep_camera": False})
+    assert calls[1][0] == "ensure_mic_on"
+
+    calls.clear()
+    assert meet_bot._prepare_av(object(), realtime=False) == "live"
+    assert calls == [("mute_local_av", {"keep_mic": False, "keep_camera": False})]
+
+
+def test_spanish_datetime_and_clock_injected_into_instructions():
+    """The voice model has no clock: the session gets today's date/time or it guesses (it answered
+    "septiembre" on a December day)."""
+    from datetime import datetime
+
+    from google_meet_plugin import meet_bot
+
+    assert meet_bot._spanish_datetime(datetime(2026, 12, 7, 19, 30)) == "lunes 7 de diciembre de 2026, 19:30"
+    text = meet_bot._instructions_with_now("Sé breve.")
+    assert text.startswith("Sé breve.")
+    assert "hora de Ciudad de México" in text and " de " in text
 
 
 def test_mute_local_av_keeps_camera_when_avatar_configured(tmp_path):
@@ -958,9 +1150,11 @@ def test_mute_local_av_keeps_camera_when_avatar_configured(tmp_path):
     assert "camera-off" in page3.clicked and "mic-off" in page3.clicked
 
 
-def test_bot_passes_avatar_camera_to_chromium(tmp_path, monkeypatch):
-    """run_bot serves the avatar y4m to Chromium via --use-file-for-fake-video-capture, and omits
-    the flag when no camera file is configured (then the green test pattern is what Meet sees)."""
+def test_bot_serves_the_avatar_through_the_system_virtual_camera(_isolate_home, tmp_path,
+                                                                 monkeypatch):
+    """El bot entrega el avatar como cámara REAL del sistema (v4l2loopback) y deja el micrófono real:
+    nada de --use-file-for-fake-video-capture, que arrastraría --use-fake-device-for-media-stream y
+    convertiría el micrófono en el tono falso de Chromium (bot mudo)."""
     import sys
     import types
 
@@ -991,16 +1185,23 @@ def test_bot_passes_avatar_camera_to_chromium(tmp_path, monkeypatch):
     monkeypatch.setattr(meet_bot, "chromium_executable", lambda: "/usr/bin/chromium")
     monkeypatch.setenv("HERMES_MEET_URL", "https://meet.google.com/abc-defg-hij")
     monkeypatch.setenv("HERMES_MEET_OUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setenv("HERMES_MEET_MODE", "realtime")
 
-    # no avatar configured -> no capture flag
-    monkeypatch.delenv("HERMES_MEET_CAMERA_FILE", raising=False)
-    assert meet_bot.run_bot() == 4
-    assert not any(a.startswith("--use-file-for-fake-video-capture") for a in launched[0]["args"])
+    dev = tmp_path / "video10"
+    seen = {}
+    monkeypatch.setattr(meet_bot, "_ensure_virtual_camera", lambda: dev)
+    monkeypatch.setattr(meet_bot, "_start_avatar_feeder", lambda d: seen.setdefault("fed", d))
 
-    # avatar configured -> flag carries the path, fake device still serves the silent mic
-    cam = tmp_path / "avatar.y4m"
-    cam.write_bytes(b"Y4M")
-    monkeypatch.setenv("HERMES_MEET_CAMERA_FILE", str(cam))
+    assert meet_bot.run_bot() == 4  # la navegación del doble corta ahí
+    assert seen["fed"] == dev
+    args = launched[0]["args"]
+    assert not any(a.startswith("--use-file-for-fake-video-capture") for a in args)
+    assert "--use-fake-device-for-media-stream" not in args  # el micrófono debe seguir siendo el real
+
+    # sin cámara virtual el bot no entra: nunca arranca sin imagen
+    def _boom():
+        raise RuntimeError("v4l2loopback no creó la cámara virtual")
+
+    monkeypatch.setattr(meet_bot, "_ensure_virtual_camera", _boom)
     assert meet_bot.run_bot() == 4
-    assert "--use-file-for-fake-video-capture=" + str(cam) in launched[1]["args"]
-    assert "--use-fake-device-for-media-stream" in launched[1]["args"]
+    assert len(launched) == 1

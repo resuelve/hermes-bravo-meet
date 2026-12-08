@@ -1,4 +1,4 @@
+# El avatar es el GIF del repo (assets/avatar.gif), alimentado a v4l2loopback: no se ignora nada de assets/
 __pycache__/
-*.pyc
-*.pyo
-.DS_Store
+*.py[cod]
+.pytest_cache/

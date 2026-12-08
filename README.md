@@ -109,6 +109,19 @@ status` report the result as `micState` (`unmuted`, `unmuted_clicked`, `unknown`
 Transcribe mode turns the camera and the mic off before joining and never unmutes
 (`micState` `muted`); realtime turns only the camera off.
 
+### Behaviour you can set from the environment
+
+Nothing below is hardcoded: an unset variable means the feature is off (or the bot
+joins silently), and the per-join arguments win over the environment.
+
+| Variable | What it does | Per-join override |
+|---|---|---|
+| `HERMES_MEET_GREETING` | Text the bot says once it is admitted **and** its mic is confirmed open. Supports `{saludo}` (buenos días/tardes/noches), `{dia}`, `{fecha}` and `{hora}` in Mexico City time. Empty = joins without saying anything | `meet_join(greeting=…)`, `hermes meet join --greeting "…"` |
+| `HERMES_MEET_WAKE_WORD` | Word that must always be answered when a person says it in the call (default `hermes`; `""` disables it) | — |
+| `HERMES_MEET_REALTIME_VOICE` | OpenAI Realtime voice name (default `alloy`) | `meet_join` sets it per profile |
+| `HERMES_MEET_REALTIME_INSTRUCTIONS` | System instructions: scope, language, tone, what it may never do | — |
+| `HERMES_MEET_CAMERA_FILE` | **Ya no existe como interruptor**: la cámara es siempre el avatar `assets/avatar.gif` que viaja dentro del paquete del plugin, servido a Meet como cámara real del sistema (v4l2loopback + ffmpeg). Si no se puede montar, el bot no entra (error explícito) en vez de salir sin cámara | — |
+
 ## Remote node host
 
 On the node machine (e.g. user's Mac with a signed-in Chrome):

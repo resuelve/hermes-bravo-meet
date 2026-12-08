@@ -61,6 +61,9 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--headed", action="store_true", help="show browser")
     p["join"].add_argument("--mode", choices=("transcribe", "realtime"), default="transcribe",
                            help="transcribe (default, listen-only) or realtime (speak via OpenAI Realtime)")
+    p["join"].add_argument("--greeting", default=None,
+                           help="text the bot speaks once admitted (realtime only); "
+                                "defaults to the profile's HERMES_MEET_GREETING")
     p["join"].add_argument("--node", default=None,
                            help="remote node name, or 'auto' to use the sole registered node")
     p["transcript"].add_argument("--last", type=int, default=None)
@@ -75,7 +78,7 @@ _DISPATCH = {
     "install": lambda a: _cmd_install(realtime=bool(a.realtime), assume_yes=bool(a.yes)),
     "auth": lambda a: _cmd_auth(),
     "join": lambda a: _cmd_join(url=a.url, guest_name=a.guest_name, duration=a.duration, headed=a.headed,
-                                mode=a.mode, node=a.node),
+                                mode=a.mode, node=a.node, greeting=a.greeting),
     "status": lambda a: _print_result(pm.status()),
     "transcript": lambda a: _cmd_transcript(last=a.last),
     "say": lambda a: _cmd_say(text=a.text, node=a.node),
@@ -246,16 +249,20 @@ def _remote(node: str, op: str, call) -> int:
 
 
 def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: bool,
-              mode: str = "transcribe", node: Optional[str] = None) -> int:
+              mode: str = "transcribe", node: Optional[str] = None,
+              greeting: Optional[str] = None) -> int:
     if not _is_safe_meet_url(url):
         print(f"refusing: not a meet.google.com URL: {url}")
         return 2
+    greeting = (greeting or "").strip() or None
     if node:
         return _remote(node, "start_bot", lambda c: c.start_bot(
-            url=url, guest_name=guest_name, duration=duration, headed=headed, mode=mode))
+            url=url, guest_name=guest_name, duration=duration, headed=headed, mode=mode,
+            greeting=greeting))
     auth = _auth_state_path()
     return _print_result(pm.start(url=url, headed=headed, guest_name=guest_name, duration=duration,
-                                  auth_state=str(auth) if auth.is_file() else None, mode=mode))
+                                  auth_state=str(auth) if auth.is_file() else None, mode=mode,
+                                  greeting=greeting))
 
 
 def _cmd_say(text: str, node: Optional[str] = None) -> int:

@@ -97,24 +97,23 @@ def test_connect_sends_session_update_with_voice_and_instructions(monkeypatch):
     )
     sess.connect()
 
-    # Auth + beta headers set.
+    # Auth header set (the GA Realtime endpoint takes no OpenAI-Beta header).
     assert captured["url"].startswith("wss://api.openai.com/v1/realtime")
     assert "model=gpt-realtime" in captured["url"]
     headers = captured["headers"] or []
     hdict = dict(headers)
     assert hdict.get("Authorization") == "Bearer sk-test"
-    assert hdict.get("OpenAI-Beta") == "realtime=v1"
 
-    # First frame sent must be session.update with the right shape.
+    # First frame sent must be session.update with the GA realtime shape.
     assert len(ws.sent) == 1
     update = ws.sent[0]
     assert update["type"] == "session.update"
     s = update["session"]
-    assert s["voice"] == "verse"
+    assert s["type"] == "realtime"
     assert s["instructions"] == "Be brief."
-    assert set(s["modalities"]) == {"audio", "text"}
-    assert s["output_audio_format"] == "pcm16"
-    assert s["input_audio_format"] == "pcm16"
+    out = s["audio"]["output"]
+    assert out["voice"] == "verse"
+    assert out["format"] == {"type": "audio/pcm", "rate": 24000}
 
 
 # ---------------------------------------------------------------------------
@@ -130,8 +129,8 @@ def test_speak_sends_create_and_response_and_writes_audio(monkeypatch, tmp_path)
 
     recv_frames = [
         {"type": "response.created"},
-        {"type": "response.audio.delta", "delta": b64},
-        {"type": "response.audio.delta", "delta": base64.b64encode(b"more").decode()},
+        {"type": "response.output_audio.delta", "delta": b64},
+        {"type": "response.output_audio.delta", "delta": base64.b64encode(b"more").decode()},
         {"type": "response.done"},
     ]
     ws = _FakeWS(recv_frames=recv_frames)
@@ -149,10 +148,12 @@ def test_speak_sends_create_and_response_and_writes_audio(monkeypatch, tmp_path)
     item = ws.sent[1]["item"]
     assert item["role"] == "user"
     assert item["content"][0]["type"] == "input_text"
-    assert item["content"][0]["text"] == "Hello everyone."
+    # Verbatim prompt: the words to read are quoted, so the model cannot answer them instead.
+    item_text = item["content"][0]["text"]
+    assert "Hello everyone." in item_text and "No agregues nada antes ni después" in item_text
 
     resp = ws.sent[2]["response"]
-    assert resp["modalities"] == ["audio"]
+    assert resp["output_modalities"] == ["audio"]
 
     # Audio file got decoded + appended bytes.
     data = sink.read_bytes()
@@ -160,6 +161,64 @@ def test_speak_sends_create_and_response_and_writes_audio(monkeypatch, tmp_path)
     assert result["ok"] is True
     assert result["bytes_written"] == len(audio_bytes) + len(b"more")
     assert result["duration_ms"] >= 0.0
+
+
+def test_respond_asks_the_model_to_answer_instead_of_reading(monkeypatch, tmp_path):
+    """Wake-word turns: `respond` sends the heard question plus an instruction not to read it."""
+    from google_meet_plugin.realtime.openai_client import RealtimeSession
+
+    b64 = base64.b64encode(b"PCM!").decode()
+    ws = _FakeWS(recv_frames=[{"type": "response.created"},
+                              {"type": "response.output_audio.delta", "delta": b64},
+                              {"type": "response.done"}])
+    _install_fake_websockets(monkeypatch, ws)
+    sink = tmp_path / "out.pcm"
+    sess = RealtimeSession(api_key="sk-test", audio_sink_path=sink)
+    sess.connect()
+    result = sess.respond("Oye Hermes, ¿me escuchas?")
+
+    item_text = ws.sent[1]["item"]["content"][0]["text"]
+    assert item_text.startswith("Oye Hermes, ¿me escuchas?")
+    assert "No leas la pregunta" in item_text
+    assert ws.sent[2]["response"]["output_modalities"] == ["audio"]
+    assert sink.read_bytes() == b"PCM!"
+    assert result["ok"] is True
+
+
+def test_speaker_holds_the_queue_while_the_mic_is_muted(tmp_path):
+    """Check the mic before speaking: a muted bot must not consume (and lose) the queued line."""
+    from google_meet_plugin.realtime.openai_client import RealtimeSpeaker
+
+    class _FakeSession:
+        def __init__(self):
+            self.spoken = []
+
+        def speak(self, text):
+            self.spoken.append(text)
+            return {"ok": True, "bytes_written": 1, "duration_ms": 0.0}
+
+    queue = tmp_path / "q.jsonl"
+    queue.write_text(json.dumps({"id": "a1", "text": "hola"}) + "\n", encoding="utf-8")
+    sess = _FakeSession()
+    allow = {"ok": False}
+
+    def _stop_after(n):
+        ticks = {"n": 0}
+
+        def _stop():
+            ticks["n"] += 1
+            return ticks["n"] > n
+        return _stop
+
+    sp = RealtimeSpeaker(session=sess, queue_path=queue, can_speak=lambda: allow["ok"])
+    sp.run_until_stopped(_stop_after(3), poll_interval=0)
+    assert sess.spoken == []
+    assert json.loads(queue.read_text(encoding="utf-8").splitlines()[0])["id"] == "a1"
+
+    allow["ok"] = True
+    sp.run_until_stopped(_stop_after(3), poll_interval=0)
+    assert sess.spoken == ["hola"]
+    assert queue.read_text(encoding="utf-8").strip() == ""
 
 
 def test_close_is_idempotent_and_closes_ws(monkeypatch):

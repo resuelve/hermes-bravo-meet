@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import importlib.util
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -98,7 +99,7 @@ _DISPATCH = {
 def meet_command(args: argparse.Namespace) -> int:
     sub = args.meet_command
     if not sub:
-        print("usage: hermes meet {setup,auth,join,status,transcript,say,stop,clean,node}")
+        print("usage: hermes meet {install,setup,auth,join,status,transcript,say,stop,clean,node}")
         return 2
     handler = _DISPATCH.get(sub)
     if handler is None:
@@ -127,6 +128,21 @@ def _cmd_setup() -> int:
     print(f"  chromium       : {chromium_msg}")
     auth_path = _auth_state_path()
     print("  google auth    : " + (f"ok ({auth_path})" if auth_path.is_file() else "not saved — run: hermes meet auth"))
+    # Dependencias del modo realtime: se informan siempre, sin bloquear la transcripción.
+    for name, exe in (("pulseaudio", "pactl"), ("ffmpeg", "ffmpeg")):
+        print(f"  {name:<15}: " + (f"ok ({shutil.which(exe)})" if shutil.which(exe)
+              else f"NOT found — install it (needed for realtime / avatar camera)"))
+    dev = "/dev/video10"
+    if Path("/sys/module/v4l2loopback").is_dir():
+        caps = Path("/sys/module/v4l2loopback/parameters/exclusive_caps")
+        mode = caps.read_text(encoding="utf-8").strip() if caps.is_file() else "?"
+        print(f"  avatar camera  : v4l2loopback cargado (exclusive_caps={mode}), nodo {dev}"
+              + ("" if Path(dev).exists() else " — se creará al entrar"))
+    else:
+        print("  avatar camera  : v4l2loopback NO cargado — install v4l2loopback-dkms "
+              "(sin cámara el bot no entra)")
+    key = os.environ.get("HERMES_MEET_REALTIME_KEY") or os.environ.get("OPENAI_API_KEY")
+    print("  openai key     : " + ("present" if key else "not set — realtime needs HERMES_MEET_REALTIME_KEY"))
     print()
     all_ok = system_ok and pw_ok and chromium_ok
     print("ready. Join a meeting:  hermes meet join https://meet.google.com/abc-defg-hij" if all_ok

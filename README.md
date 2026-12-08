@@ -1,209 +1,193 @@
-<p align="center"><img src="../assets/google-meet.jpg" alt="Google Meet: official Hermes Agent plugin" width="100%"></p>
+# bravo-meet
 
-# google-meet plugin
+Bot de **Google Meet** para Hermes: entra a una llamada, transcribe los subtítulos en vivo
+y, si se le pide, habla dentro de la llamada con voz sintética. La cámara del bot es un GIF
+animado que viaja en el propio plugin.
 
-> Part of the [Hermes Official Plugins](../README.md), Nous Research's official plugins for Hermes Agent. Formerly bundled with Hermes core as `google_meet`; existing users are migrated automatically.
+- Un bot por reunión, siempre con una URL explícita. Nada de escanear calendario ni marcar solo.
+- La transcripción se guarda local, con **quién habla** en cada línea.
+- El audio de la reunión **nunca** sale de la máquina: la entrada es la lectura de los subtítulos.
+- La salida a OpenAI es sólo texto (lo que se le dicta y la frase que dispara la palabra clave).
 
-Let the hermes agent join a Google Meet call, transcribe it, optionally speak
-in it, and do the followup work afterwards.
+## Qué hace
 
-## What ships
-
-| Version | What | Status |
+| Modo | Qué hace | Cómo se pide |
 |---|---|---|
-| v1 | Transcribe-only: Playwright joins Meet, scrapes captions to transcript file | ✓ ships by default |
-| v2 | Realtime speech out: bot speaks in-call via OpenAI Realtime + BlackHole/PulseAudio null-sink; input stays caption-derived | opt in with `mode='realtime'` (local bot only, see [Known limitations](#known-limitations)) |
-| v3 | Remote node host: run the bot on a different machine than the gateway | opt in with `node='<name>'` (transcribe only) |
+| `transcribe` (por defecto) | Entra con cámara y micrófono apagados, enciende los subtítulos y escribe `transcript.txt` | `hermes meet join <url>` |
+| `realtime` | Lo anterior + hablar en la llamada: texto → OpenAI Realtime → PCM → micrófono virtual | `--mode realtime` |
+| `node` | Corre el bot en otra máquina (sólo transcripción) y se le manda desde el gateway | `hermes meet node run` |
 
-## Architecture
+En `realtime` el bot además:
 
+- **Nunca entra muteado**: si Meet lo sienta con el micrófono cerrado, lo abre y lo deja abierto;
+  antes de cada frase valida de nuevo y sólo entonces habla.
+- **Contesta a la palabra clave** cuando la dice la persona configurada. Valor por defecto: `hermes`.
+- **Lee literal** lo que se le dicta: sin resúmenes, sin «entendido», sin «aquí va».
+- **Se presenta** con un saludo opcional (por variable de entorno; vacío = entra callado).
+- **Se ve con su avatar**: `assets/avatar.gif`, servido a Meet como cámara real del sistema.
+
+## Dependencias
+
+| Qué | Detalle | Obligatorio |
+|---|---|---|
+| Hermes Agent | `>= 0.23.3` | sí |
+| Python | `>= 3.11` (el plugin instala `playwright==1.64.0` en su entorno) | sí |
+| Chromium | Lo baja `hermes meet install` mediante Hermes | sí |
+| PulseAudio o PipeWire | `pactl`, `paplay`, `parec` (paquete `pulseaudio-utils`) | sí, para `realtime` |
+| ffmpeg | Alimenta la cámara virtual y compone el avatar | sí, para que haya cámara |
+| v4l2loopback | Módulo del kernel (`v4l2loopback-dkms`) con `exclusive_caps=1` | sí, en Linux |
+| sudo sin contraseña | Para `modprobe v4l2loopback` y `chown` del nodo `/dev/videoN` | sí, en Linux |
+| OpenAI Realtime | `OPENAI_API_KEY` o `HERMES_MEET_REALTIME_KEY` | sólo `realtime` |
+| Cuenta de Google | Sólo para entrar identificado (`hermes meet auth`); el agente entra como invitado | opcional |
+
+En Linux, una vez:
+
+```bash
+sudo apt-get install -y v4l2loopback-dkms ffmpeg pulseaudio-utils
+echo "$USER ALL=(root) NOPASSWD: /usr/sbin/modprobe, /usr/bin/chown" | sudo tee /etc/sudoers.d/hermes-meet
 ```
-┌─ gateway (Linux box, where hermes runs) ────────────────────────────┐
-│                                                                      │
-│   agent → meet_join(url, node='my-mac')                              │
-│         │                                                            │
-│         └─ NodeClient ─── ws ────┐                                   │
-│                                  │                                   │
-└──────────────────────────────────┼───────────────────────────────────┘
-                                   │ ws (shared token, no TLS)
-                                   ▼
-┌─ node host (user's Mac, signed-in Chrome lives here) ───────────────┐
-│                                                                      │
-│   NodeServer (from `hermes meet node run`)                           │
-│     │                                                                │
-│     ├─ start_bot → process_manager.start() → spawns meet_bot         │
-│     │                                                                │
-│     └─ meet_bot (Playwright)                                         │
-│        ├─ Chromium → meet.google.com                                 │
-│        ├─ caption scraper → transcript.txt                           │
-│        └─ (realtime, local bot only) RealtimeSpeaker thread          │
-│             ↓                                                        │
-│           OpenAI Realtime WS → speaker.pcm                           │
-│             ↓                                                        │
-│           paplay → null-sink ← Chrome fake mic                       │
-│                                                                      │
-└──────────────────────────────────────────────────────────────────────┘
+
+En macOS el modo `realtime` usa BlackHole 2ch (`brew install blackhole-2ch ffmpeg`) y hay que
+elegir BlackHole como entrada en Ajustes → Sonido; el bot no cambia la entrada del sistema.
+La cámara avatar y el micrófono virtual son sólo Linux.
+
+## Instalación
+
+```bash
+git clone https://github.com/resuelve/hermes-bravo-meet.git ~/.hermes/plugins/bravo-meet
+hermes plugins list | grep bravo-meet        # comprobar que Hermes lo ve
+hermes meet install --realtime               # Chromium + herramientas de audio
+hermes meet setup                            # preflight: dice qué falta
+hermes meet auth                             # opcional: sesión de Google
 ```
 
-Without v3: the whole right column runs on the gateway machine.
-Without v2: the "realtime" path is skipped; transcribe runs alone.
+`hermes meet setup` es el primer comando a correr si algo no arranca: revisa Chromium,
+PulseAudio, ffmpeg, v4l2loopback y la llave de OpenAI, y dice cuál falla.
 
-## Files
+## Configuración
 
-| Path | Purpose |
+Todo va en el `.env` del perfil (`~/.hermes/.env`, modo `600`). Sin variable, la función está
+apagada y el bot entra callado.
+
+| Variable | Qué hace |
 |---|---|
-| `plugin.yaml` | manifest |
-| `__init__.py` | `register(ctx)` — registers 5 tools + `on_session_finalize` hook + `hermes meet` CLI |
-| `meet_bot.py` | Playwright bot subprocess (standalone; `process_manager` spawns it with the plugin directory mounted as a package) |
-| `process_manager.py` | local bot lifecycle + `enqueue_say` |
-| `tools.py` | agent-facing tools + node-routing helper |
-| `cli.py` | `hermes meet setup / auth / join / status / transcript / say / stop / node ...` |
-| `audio_bridge.py` | v2: PulseAudio null-sink (Linux) + BlackHole probe (macOS) |
-| `realtime/openai_client.py` | v2: `RealtimeSession` + `RealtimeSpeaker` (file-queue → OpenAI Realtime WS → PCM) |
-| `node/protocol.py` | v3: message envelope + validation |
-| `node/registry.py` | v3: `$HERMES_HOME/workspace/meetings/nodes.json` |
-| `node/server.py` | v3: `NodeServer` (runs on host machine) |
-| `node/client.py` | v3: `NodeClient` (used by tool handlers + CLI on gateway) |
-| `node/cli.py` | v3: `hermes meet node {run,list,approve,remove,status,ping}` |
-| `SKILL.md` | agent usage guide |
+| `HERMES_MEET_GREETING` | Saludo que dice una vez admitido y con el micro abierto. Plantilla: `{saludo}`, `{dia}`, `{fecha}`, `{hora}` en hora de CDMX. Vacío = sin saludo |
+| `HERMES_MEET_WAKE_WORD` | Palabra que dispara una respuesta cuando la dice una persona (por defecto `hermes`; vacío la desactiva) |
+| `HERMES_MEET_WAKE_SPEAKER` | Nombre visible de la **única** persona que puede despertarlo (sin distinguir mayúsculas ni acentos). Vacío = cualquiera |
+| `HERMES_MEET_REALTIME_KEY` | Llave de OpenAI para el modo realtime (si falta, usa `OPENAI_API_KEY`) |
+| `HERMES_MEET_REALTIME_MODEL` | Modelo de Realtime (por defecto `gpt-realtime`) |
+| `HERMES_MEET_REALTIME_VOICE` | Voz (por defecto `alloy`) |
+| `HERMES_MEET_REALTIME_INSTRUCTIONS` | Instrucciones de sesión: alcance, idioma, tono y lo que nunca debe hacer |
+| `HERMES_MEET_GUEST_NAME` | Nombre con el que entra como invitado (por defecto `Hermes Agent`) |
 
-## Local quick start
+La palabra clave se compara contra el **nombre visible** que Meet pone en el subtítulo, así que
+si cambias tu nombre en Meet hay que actualizar `HERMES_MEET_WAKE_SPEAKER`.
+
+## Uso desde la terminal
 
 ```bash
-hermes plugins install google-meet
-hermes meet install                                      # Chromium
-hermes meet setup                                        # preflight
-hermes meet auth                                         # optional
-hermes meet join https://meet.google.com/abc-defg-hij    # transcribe
-```
-
-## Realtime mode
-
-Linux (preferred, most automated):
-```bash
-hermes meet install --realtime                     # installs pulseaudio-utils
-echo 'OPENAI_API_KEY=sk-...' >> ~/.hermes/.env
 hermes meet join https://meet.google.com/abc-defg-hij --mode realtime
-# then from the agent or CLI:
-hermes meet say "Good morning everyone, I'm the note-taker bot."
+hermes meet join <url> --greeting "Buenas tardes, ya estoy en la llamada"
+hermes meet status                     # estado vivo del bot
+hermes meet transcript --last 20       # últimas líneas
+hermes meet say "Texto a leer tal cual en la llamada"
+hermes meet stop                       # salir de la reunión
 ```
 
-macOS:
-```bash
-hermes meet install --realtime     # runs: brew install blackhole-2ch ffmpeg
-# then — manually! — open System Settings → Sound → Input → BlackHole 2ch
-echo 'OPENAI_API_KEY=sk-...' >> ~/.hermes/.env
-hermes meet join https://meet.google.com/abc-defg-hij --mode realtime
-```
+`say` sólo funciona en `realtime`; si no, rechaza el pedido en vez de quedarse callado.
 
-On macOS, hermes will **not** switch your system audio input automatically — the
-user has to do it. This is deliberate: switching default input on a whim would
-be a surprising side effect.
+## Uso desde el agente
 
-Realtime mode is **speak-only**: `speaker.pcm` is streamed into the virtual mic by a
-stdin-fed `paplay` / `ffmpeg` pump that follows the file as Realtime appends audio.
-Incoming speech is still the caption scrape (v1) — meeting audio is never sent to the
-Realtime session, so there is no barge-in on raw audio and no STT billing. After
-admission the bot unmutes itself if Meet seated it muted; `status.json` / `hermes meet
-status` report the result as `micState` (`unmuted`, `unmuted_clicked`, `unknown`).
-Transcribe mode turns the camera and the mic off before joining and never unmutes
-(`micState` `muted`); realtime turns only the camera off.
+| Herramienta | Para qué |
+|---|---|
+| `meet_join` | Entrar a la llamada (`mode`, `greeting`, `duration`, `node`) |
+| `meet_status` | Estado: en llamada, micrófono, cámara, participantes, último error |
+| `meet_transcript` | Leer la transcripción |
+| `meet_say` | Hablar en la llamada (sólo `realtime`) |
+| `meet_leave` | Salir |
 
-### Behaviour you can set from the environment
+## Transcripciones
 
-Nothing below is hardcoded: an unset variable means the feature is off (or the bot
-joins silently), and the per-join arguments win over the environment.
+Una carpeta por reunión en `$HERMES_HOME/workspace/meetings/<meeting-id>/`:
 
-| Variable | What it does | Per-join override |
-|---|---|---|
-| `HERMES_MEET_GREETING` | Text the bot says once it is admitted **and** its mic is confirmed open. Supports `{saludo}` (buenos días/tardes/noches), `{dia}`, `{fecha}` and `{hora}` in Mexico City time. Empty = joins without saying anything | `meet_join(greeting=…)`, `hermes meet join --greeting "…"` |
-| `HERMES_MEET_WAKE_WORD` | Word that must always be answered when a person says it in the call (default `hermes`; `""` disables it) | — |
-| `HERMES_MEET_WAKE_SPEAKER` | Visible name of the **only** person whose wake word wakes the bot (case- and accent-insensitive). Unset/empty = anybody in the call can wake it | — |
-| `HERMES_MEET_REALTIME_VOICE` | OpenAI Realtime voice name (default `alloy`) | `meet_join` sets it per profile |
-| `HERMES_MEET_REALTIME_INSTRUCTIONS` | System instructions: scope, language, tone, what it may never do | — |
-| `HERMES_MEET_CAMERA_FILE` | **Ya no existe como interruptor**: la cámara es siempre el avatar `assets/avatar.gif` que viaja dentro del paquete del plugin, servido a Meet como cámara real del sistema (v4l2loopback + ffmpeg). Si no se puede montar, el bot no entra (error explícito) en vez de salir sin cámara | — |
+| Archivo | Contenido |
+|---|---|
+| `transcript.txt` | Una línea por frase: `[HH:MM:SS] Nombre (id=xxxxxxxxxx): texto` |
+| `transcript.jsonl` | Lo mismo con detalle: `speaker`, `id`, `avatar`, `participantId`, `self`, `text` |
+| `status.json` | Estado vivo (se sobrescribe) |
+| `bot.log`, `say_*.jsonl`, `mic_log.jsonl` | Log, cola de voz y diagnóstico del micrófono |
 
-### Retención de transcripciones
+Sobre el hablante: Meet no publica un id de participante en la fila de subtítulo, así que el
+`id` sale de la URL del avatar —única por cuenta de Google— como hash corto. Eso separa a dos
+personas con el mismo nombre visible; no separa al bot de su dueño cuando comparten cuenta, y
+ahí lo que distingue al bot es la etiqueta `Tú` (`self: true`).
 
-Cada reunión deja su carpeta en `$HERMES_HOME/workspace/meetings/<meeting-id>/`
-(`transcript.txt`, `transcript.jsonl`, `status.json`, `bot.log`, `say_*.jsonl`, `mic_log.jsonl`,
-`screenshot.png` cuando lo pides). Nada se sube a ningún lado y **no hay límite de
-edad por defecto**: se acumulan hasta que las borras.
-
-`transcript.txt` guarda una línea por frase como `[HH:MM:SS] Nombre (id=xxxxxxxxxx): texto`.
-El `id` es la identidad estable del hablante cuando Meet la expone: hoy la fila de subtítulos
-sólo trae el nombre visible y el avatar (URL única por cuenta de Google), así que el id es un
-hash corto de esa URL — esto distingue a dos participantes con el **mismo** nombre visible.
-`transcript.jsonl` lleva el detalle por línea (`speaker`, `id`, `avatar`, `participantId`,
-`self`, `text`).
+No hay límite de edad por defecto: se acumulan hasta que las borras. Cada reentrada a la misma
+URL reinicia su `transcript.txt`.
 
 ```bash
 hermes meet clean --older-than 7d --dry-run   # qué se borraría
-hermes meet clean --older-than 7d             # borra lo más viejo que 7 días
-hermes meet clean --older-than 24h            # 30m, 24h, 7d, 2w
-hermes meet clean --all                       # todas las terminadas, sin importar edad
+hermes meet clean --older-than 7d             # más viejo que 7 días (30m, 24h, 2w)
+hermes meet clean --all                       # todas las terminadas
 ```
 
-La edad de una reunión es la de su archivo más nuevo (una llamada larga nunca se corta
-a la mitad), la reunión activa no se toca nunca, `auth.json` tampoco, y `--dry-run` solo
-informa. Cada arranque de la misma URL reinicia su `transcript.txt`.
+La edad se mide por el archivo más nuevo de cada reunión (una llamada larga no se corta), la
+reunión activa nunca se toca, `auth.json` tampoco, y `--dry-run` sólo informa.
 
-## Remote node host
+## Diagnóstico
 
-On the node machine (e.g. user's Mac with a signed-in Chrome):
 ```bash
-hermes plugins install google-meet
-hermes meet install
-hermes meet node run --display-name my-mac --host 0.0.0.0 --port 18789
-# prints the bearer token on first run; copy it
+hermes meet status                                   # estado y último error
+touch $OUT_DIR/dump.request && sleep 4               # vuelca el DOM: dom_debug.json
+touch $OUT_DIR/screenshot.request && sleep 4         # captura: screenshot.png
 ```
 
-On the gateway:
+`dom_debug.json` trae participantes (id, self, vídeo), filas de subtítulos con su HTML, avatares
+y la región de subtítulos detectada: es lo que se usa cuando Meet cambia su interfaz.
+Si la cámara no aparece, revisar `cameraDevice` en `status.json` y que el proceso
+`ffmpeg … -f v4l2 /dev/videoN` esté vivo.
+
+## Qué sale de la máquina
+
+| Qué | A dónde |
+|---|---|
+| URL, nombre de invitado, cámara y micrófono del bot | Google Meet, vía Chromium de Playwright |
+| Cookies de sesión, sólo si corriste `hermes meet auth` | Google, como la sesión del navegador |
+| Subtítulos | A ningún lado por sí solos: se leen en la página y se escriben en local. Salen de la máquina sólo si el agente los lee con `meet_transcript`, y entonces van al proveedor del modelo como cualquier salida de herramienta |
+| Instrucciones de sesión, nombre de la voz y cada texto de `say` | OpenAI (`wss://api.openai.com/v1/realtime`) |
+| Audio de la reunión | **Nunca**: el plugin no lee audio de la llamada |
+| Modo nodo | El nodo aprobado, por WebSocket con token compartido |
+
+## Limitaciones conocidas
+
+- **La interfaz de Meet se busca en inglés** (`hl=en`): sala de espera, subtítulos y fin de
+  llamada. El idioma de los subtítulos lo decide Meet por participante.
+- **Una reunión activa por bot**: un segundo `join` saca al anterior.
+- **Los nodos remotos son sólo transcripción**: no hablan.
+- **La cámara requiere Linux** con v4l2loopback y `sudo -n`; si no se puede montar, el bot no
+  entra y lo reporta (`error`), en vez de entrar sin cámara.
+- **Aviso legal**: graba y transcribe lo que se dice en la reunión; avisar a los participantes
+  es responsabilidad de quien lo usa.
+
+## Pruebas
+
 ```bash
-hermes meet node approve my-mac ws://<mac-ip>:18789 <token>
-hermes meet node ping my-mac
-# now any meet_* tool call accepts node='my-mac' (or 'auto')
+cd ~/.hermes/plugins/bravo-meet
+PYTHONPATH=$HERMES_HOME/hermes-agent python3 -m pytest -q     # 77 pruebas
 ```
 
-## What leaves your machine
+## Estructura
 
-Read off the code at this commit (paths are in this directory):
-
-| What | Goes to | Where in the code |
-|---|---|---|
-| The Meet URL, the guest name, and the bot's camera and microphone | Google Meet (meet.google.com), through Playwright's Chromium. The bot turns Chromium's fake camera off before joining and again once admitted, and in transcribe mode the fake microphone too, so the call sees no video and hears nothing; in realtime mode the microphone is the virtual device carrying the agent's speech | `meet_bot.py` `run_bot` (launch, `page.goto`, fake-device flags), `_join`, `_mute_local_av`, `_ensure_mic_on` |
-| Your Google session cookies, if you ran `hermes meet auth` | Google, as the browser's signed-in session. Only `hermes meet join` on the CLI uses them; the agent's `meet_join` tool joins as a guest | `cli.py` `_cmd_auth`, `_cmd_join`; `tools.py` `handle_meet_join` (passes no `auth_state`) |
-| Captions | Nowhere by themselves. The bot reads Meet's live captions in the page and appends them to `transcript.txt` in the profile's `workspace/meetings/<meeting-id>/`. They leave the machine only when the agent reads them with `meet_transcript`: the tool result goes to your configured model provider like any tool output | `meet_bot.py` `_CAPTION_OBSERVER_JS`, `_BotState.record_caption`; `process_manager.py` `transcript` |
-| Realtime mode: the session instructions, the voice name and each `meet_say` text | OpenAI, over `wss://api.openai.com/v1/realtime`, with `HERMES_MEET_REALTIME_KEY` (or `OPENAI_API_KEY`). OpenAI sends back synthesized speech (PCM), which is written to `speaker.pcm` and played into the virtual microphone, so it reaches the meeting through Google Meet | `realtime/openai_client.py` `RealtimeSession.connect` (`session.update`), `speak` (`conversation.item.create` with `input_text`, `response.create`); `meet_bot.py` `_start_pcm_pump` |
-| Meeting audio | Never sent to OpenAI or anywhere else by the plugin: no audio is read from the call. Barge-in sends only `response.cancel`, triggered by a caption | `realtime/openai_client.py` `cancel_response` |
-| Remote node mode: requests (Meet URL, guest name, duration, `meet_say` text) and replies (status, transcript lines) | The node you approved, over a plain WebSocket (`ws://`, no TLS built in) with the shared token in every request. The node then does all of the above from its own machine | `node/client.py`, `node/protocol.py`, `node/server.py` |
-| Installation | `hermes meet install` downloads Chromium through Hermes and, with `--realtime`, asks before running `apt-get` or `brew` for audio tools | `cli.py` `_cmd_install` |
-
-## Known limitations
-
-- **Meet's UI is matched in English.** The bot opens Meet with `hl=en`; the waiting-room, caption,
-  call-ended and removed checks read Meet's English labels. Caption language is Meet's own
-  per-participant setting and is not changed.
-- **Remote nodes run transcribe mode only.** The node server passes `url`, `guest_name`, `duration`,
-  `headed`, `auth_state`, `session_id` and `out_dir` to the bot, not `mode`, so `mode='realtime'` with
-  `node=` starts a listen-only bot and `meet_say` text is queued but never spoken
-  (`node/server.py` `_START_BOT_KEYS`).
-- **No live Meet call has been run against this plugin in CI or in the move to this repo;** the tests
-  use mocked Playwright pages, a fake Realtime socket and in-process node servers.
-
-## Safety
-
-- URL gate: only `https://meet.google.com/abc-defg-hij`, `/new`, `/lookup/<id>`.
-- No calendar scanning, no auto-dial, no auto-consent announcement.
-- Node server uses bearer-token auth; no key exchange, no TLS termination
-  built in — run it on a LAN or behind a reverse proxy you trust.
-- One active meeting per (gateway, node) pair. A second `meet_join` leaves the first.
-- `meet_say` refuses unless the active meeting was started with `mode='realtime'`.
-
-## Out of scope
-
-- **Calendar scanning** — deliberately not implemented. Join URLs must be explicit.
-- **Multi-tenant node sharing** — a node serves one gateway at a time.
-- **Windows** — audio bridging isn't tested; `register()` no-ops on Windows.
-- **System audio input switching on macOS** — user responsibility, not the bot's.
-- **Meeting-audio ingestion into Realtime** — input is caption-derived; true bidirectional audio is a separate feature.
+| Ruta | Qué es |
+|---|---|
+| `plugin.yaml` | Manifiesto: nombre `bravo-meet`, herramientas y plataformas |
+| `__init__.py` | `register(ctx)`: herramientas, hook de fin de sesión y CLI |
+| `meet_bot.py` | Bot de Playwright: unirse, subtítulos, micrófono, cámara avatar, transcripción |
+| `process_manager.py` | Ciclo de vida del proceso, cola de voz, lectura de transcripción, `clean` |
+| `tools.py` | Herramientas del agente y enrutado a nodos |
+| `cli.py` | `hermes meet {install,setup,auth,join,status,transcript,say,stop,clean,node}` |
+| `audio_bridge.py` | Sink y source virtuales de PulseAudio (BlackHole en macOS) |
+| `realtime/openai_client.py` | Sesión de OpenAI Realtime y el hilo que habla |
+| `node/` | Servidor y cliente del modo nodo remoto |
+| `assets/avatar.gif` | La cámara del bot |
+| `tests/` | 77 pruebas con Playwright y sockets simulados |
